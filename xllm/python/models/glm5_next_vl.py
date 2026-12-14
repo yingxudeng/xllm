@@ -184,8 +184,14 @@ class VisionPatchEmbed(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = hidden_states.to(dtype=self.proj.weight.dtype)
-        patches = hidden_states.view(-1, self.proj.in_channels, *self.proj.kernel_size)
-        return cast("torch.Tensor", self.proj(patches)).view(-1, self.proj.out_channels)
+        # stride == kernel_size, so Conv3d is algebraically identical to a 2-D
+        # linear projection over flattened patches and avoids 5-D Conv3d overhead.
+        in_features = self.proj.weight.numel() // self.proj.out_channels
+        return torch.nn.functional.linear(
+            hidden_states.reshape(-1, in_features),
+            self.proj.weight.reshape(self.proj.out_channels, in_features),
+            self.proj.bias,
+        )
 
 
 class VisionRotaryEmbedding(nn.Module):
