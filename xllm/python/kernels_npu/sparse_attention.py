@@ -51,7 +51,9 @@ def pool_key_indexer(
     block_table: torch.Tensor | None = None,
     layout_q: str = "BSND",
     layout_k: str = "BSND",
+    mask_mode: int = 3,
     quant_mode: int = -1,
+    sparse_indices_mode: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run CANN's fused pool-key indexer for supported layouts."""
     if layout_q == "BSND":
@@ -187,9 +189,10 @@ def pool_key_indexer(
         layout_k=layout_k,
         topk=topk,
         pool_size=pool_size,
-        mask_mode=3,
+        mask_mode=mask_mode,
         quant_mode=quant_mode,
         return_value=return_value,
+        sparse_indices_mode=sparse_indices_mode,
     )
 
 

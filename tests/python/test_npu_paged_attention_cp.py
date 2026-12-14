@@ -328,10 +328,19 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
     actual_seq_kv = torch.tensor([4], dtype=torch.int32)
     backend._mla_actual_seq_q = actual_seq_q
     backend._mla_actual_seq_kv = actual_seq_kv
-    cp_context = SimpleNamespace()
-    q_latent = torch.zeros(4, 1, 2)
+    cp_context = SimpleNamespace(
+        cp_size=2,
+        cp_rank=0,
+        total_local=2,
+        shard_index=torch.tensor([0, 3], dtype=torch.int64),
+        query_index=torch.tensor([0, 1], dtype=torch.int64),
+        segment_seq_indices=torch.tensor([0, 0], dtype=torch.int64),
+        q_cu_seqlens_tensor=torch.tensor([1, 2], dtype=torch.int32),
+        segment_kv_seq_lens_tensor=torch.tensor([1, 4], dtype=torch.int32),
+    )
+    q_latent = torch.arange(8, dtype=torch.float32).view(4, 1, 2)
     k_latent = torch.ones(4, 1, 2)
-    topk = torch.arange(4, dtype=torch.int32).view(4, 1)
+    topk = torch.arange(4, dtype=torch.int32).view(4, 1, 1)
     layer = SimpleNamespace(layer_id=0, supports_cp_nope_prefill=True)
 
     with (
@@ -340,7 +349,7 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
             return_value=SimpleNamespace(cp_context=cp_context),
         ),
         patch.object(npu_paged_attention, "reshape_paged_cache") as reshape,
-        patch.object(kernels, "sparse_flash_attention_out", return_value=torch.ones_like(q_latent)) as sparse,
+        patch.object(kernels, "sparse_flash_attention_out", side_effect=lambda q, *a, **kw: q + 10) as sparse,
     ):
         output = backend.execute_mla(q_latent, None, k_latent, None, layer, topk)
 
@@ -351,13 +360,18 @@ def test_mla_nope_cp_uses_global_rows_and_skips_rope_cache() -> None:
         nope_cache,
         nope_cache,
     )
+    # NoPE CP partitions queries to only this rank's 2 real rows ([0, 3]) and scatters back.
     sparse_args = sparse.call_args.args
+    assert sparse_args[0].shape == (2, 1, 2)
+    torch.testing.assert_close(sparse_args[0], q_latent.index_select(0, torch.tensor([0, 3])))
     assert sparse_args[7] is None
     assert sparse_args[8] is None
-    assert sparse_args[4] is backend._block_table_i32
-    assert sparse_args[5] is actual_seq_q
-    assert sparse_args[6] is actual_seq_kv
-    torch.testing.assert_close(output, torch.ones_like(q_latent))
+    torch.testing.assert_close(sparse_args[5], cp_context.q_cu_seqlens_tensor)
+    torch.testing.assert_close(sparse_args[6], cp_context.segment_kv_seq_lens_tensor)
+    expected = torch.zeros_like(q_latent)
+    expected[0] = q_latent[0] + 10
+    expected[3] = q_latent[3] + 10
+    torch.testing.assert_close(output, expected)
 
 
 @pytest.mark.parametrize("has_kv_shard", [False, True])

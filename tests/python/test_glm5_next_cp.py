@@ -227,7 +227,7 @@ def test_pcp_sp_gathers_tp_rows_before_cp_merge(layers_to_capture: tuple[int, ..
         hidden, aux = result
         assert hidden.shape == (8, 1)
         assert aux.shape[0] == 8
-        assert merged_shapes == [(4, 1), (4, 1)]
+        assert merged_shapes == [(4, 2)]
     else:
         assert result.shape == (8, 1)
         assert events[-2:] == ["tp_gather", "cp_merge:(4, 1)"]
@@ -242,6 +242,7 @@ def _cp2_context(rank: int) -> SimpleNamespace:
         shard_index=shard_index,
         shard_gather_index=shard_index,
         shard_valid_mask=torch.ones(2, dtype=torch.bool),
+        query_index=torch.tensor([0, 1], dtype=torch.int64),
         restore_index=torch.tensor([0, 2, 3, 1], dtype=torch.int64),
     )
 
@@ -355,6 +356,7 @@ def _cp2_padded_context() -> SimpleNamespace:
         shard_index=torch.tensor([0, -1], dtype=torch.int64),
         shard_gather_index=torch.tensor([0, 0], dtype=torch.int64),
         shard_valid_mask=torch.tensor([True, False]),
+        query_index=torch.tensor([0], dtype=torch.int64),
         restore_index=torch.tensor([0, 2, 3], dtype=torch.int64),
     )
 
@@ -509,8 +511,8 @@ def test_mla_cp_one_keeps_full_postprocessing() -> None:
 @pytest.mark.parametrize("sequence_parallel", [False, True])
 def test_mla_cp_projects_only_local_rows_and_overwrites_padding(sequence_parallel: bool) -> None:
     indexer = MagicMock()
-    global_topk = torch.arange(6, dtype=torch.int32).view(3, 1, 2)
-    indexer.select_qli.return_value = global_topk
+    local_topk = torch.tensor([[[0, 1]], [[0, 0]]], dtype=torch.int32)
+    indexer.select_qli.return_value = local_topk
     attention = _make_mla_attention(indexer)
     attention.hidden_size = 3
     attention.qk_nope_head_dim = 2
@@ -528,10 +530,10 @@ def test_mla_cp_projects_only_local_rows_and_overwrites_padding(sequence_paralle
     cp_context = _cp2_padded_context()
     global_hidden = torch.tensor([[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]])
     global_positions = torch.tensor([[0, 1, 2]], dtype=torch.int32)
-    global_attn_out = torch.arange(18, dtype=torch.float32).view(3, 2, 3)
+    local_attn_out = torch.arange(12, dtype=torch.float32).view(2, 2, 3)
     backend = MagicMock()
     backend.mla_index_context.return_value = object()
-    backend.execute_mla.return_value = global_attn_out
+    backend.execute_mla.return_value = local_attn_out
     merge = MagicMock(side_effect=[global_hidden.squeeze(0), global_positions.reshape(-1, 1)])
 
     def compensate(output: torch.Tensor) -> None:
@@ -555,8 +557,13 @@ def test_mla_cp_projects_only_local_rows_and_overwrites_padding(sequence_paralle
         )
 
     assert merge.call_count == 2
-    assert backend.execute_mla.call_args.args[0].shape == (3, 2, 3)
+    assert indexer.select_qli.call_args.kwargs["cp_local_output"] is True
+    assert torch.equal(indexer.select_qli.call_args.kwargs["query_rows"], torch.tensor([0], dtype=torch.int64))
+    assert backend.execute_mla.call_args.args[0].shape == (2, 2, 3)
     assert backend.execute_mla.call_args.args[2].shape == (3, 1, 3)
+    assert backend.execute_mla.call_args.kwargs["cp_local_output"] is True
+    assert backend.execute_mla.call_args.kwargs["cp_local_query"] is True
+    assert backend.execute_mla.call_args.kwargs["cp_local_topk"] is True
     assert attention.o_proj.input_shape == (2, 6)
     if sequence_parallel:
         all_reduce.assert_not_called()
@@ -565,8 +572,7 @@ def test_mla_cp_projects_only_local_rows_and_overwrites_padding(sequence_paralle
         all_reduce.assert_called_once()
         torch.testing.assert_close(output[0], torch.tensor([6.0, 7.0, 8.0]))
     assert torch.equal(output[1], torch.zeros(3))
-    torch.testing.assert_close(topk[0], global_topk[0])
-    torch.testing.assert_close(topk[1], torch.zeros((1, 2), dtype=torch.int32))
+    torch.testing.assert_close(topk, local_topk)
 
 
 @pytest.mark.parametrize("num_layers", [1, 2])
@@ -574,8 +580,8 @@ def test_dsa_cp_full_indexer_ignores_previous_topk_and_reshards_output(
     monkeypatch: pytest.MonkeyPatch, num_layers: int
 ) -> None:
     indexer = MagicMock()
-    global_topk = torch.tensor([[[10]], [[20]], [[30]], [[40]]], dtype=torch.int32)
-    indexer.select_qli.return_value = global_topk
+    local_topk = torch.tensor([[[10]], [[40]]], dtype=torch.int32)
+    indexer.select_qli.return_value = local_topk
     attentions = [_make_mla_attention(indexer) for _ in range(num_layers)]
     cp_context = _cp2_context(0)
     previous_topk = torch.tensor([[[50]], [[80]]], dtype=torch.int32)
@@ -586,7 +592,7 @@ def test_dsa_cp_full_indexer_ignores_previous_topk_and_reshards_output(
     gather = _patch_cp_gather(monkeypatch, remote_by_local)
     backend = MagicMock()
     backend.mla_index_context.return_value = object()
-    backend.execute_mla.return_value = torch.tensor([[[11.0]], [[22.0]], [[33.0]], [[44.0]]])
+    backend.execute_mla.return_value = torch.tensor([[[11.0]], [[44.0]]])
 
     with patch.object(
         glm5_next,
@@ -613,7 +619,7 @@ def test_dsa_cp_full_indexer_ignores_previous_topk_and_reshards_output(
     torch.testing.assert_close(index_args[0], torch.tensor([[[1.0], [2.0], [3.0], [4.0]]]))
     torch.testing.assert_close(index_args[2], torch.tensor([[0, 1, 2, 3]], dtype=torch.int32))
     torch.testing.assert_close(index_args[3], torch.ones(1, 4, dtype=torch.bool))
-    torch.testing.assert_close(backend.execute_mla.call_args.kwargs["topk"], global_topk)
+    torch.testing.assert_close(backend.execute_mla.call_args.kwargs["topk"], local_topk)
     for output, topk in outputs:
         torch.testing.assert_close(output, torch.tensor([[11.0], [44.0]]))
         torch.testing.assert_close(topk, torch.tensor([[[10]], [[40]]], dtype=torch.int32))
@@ -626,11 +632,10 @@ def test_dsa_cp_gathers_shared_topk_before_attention(monkeypatch) -> None:
     remote_by_local = {
         (1.0, 4.0): torch.tensor([[2.0], [3.0]]),
         (0, 3): torch.tensor([[1], [2]], dtype=torch.int32),
-        (10, 40): torch.tensor([[20], [30]], dtype=torch.int32),
     }
     gather = _patch_cp_gather(monkeypatch, remote_by_local)
     backend = MagicMock()
-    backend.execute_mla.return_value = torch.tensor([[[11.0]], [[22.0]], [[33.0]], [[44.0]]])
+    backend.execute_mla.return_value = torch.tensor([[[11.0]], [[44.0]]])
 
     with patch.object(
         glm5_next,
@@ -644,9 +649,10 @@ def test_dsa_cp_gathers_shared_topk_before_attention(monkeypatch) -> None:
             local_topk,
         )
 
-    expected_topk = torch.tensor([[[10]], [[20]], [[30]], [[40]]], dtype=torch.int32)
-    assert gather.call_count == 3
-    torch.testing.assert_close(backend.execute_mla.call_args.kwargs["topk"], expected_topk)
+    # Shared-indexer layers reuse CP-local topk without an extra CP all-gather.
+    assert gather.call_count == 2
+    assert backend.execute_mla.call_args.kwargs["cp_local_topk"] is True
+    torch.testing.assert_close(backend.execute_mla.call_args.kwargs["topk"], local_topk)
     torch.testing.assert_close(output, torch.tensor([[11.0], [44.0]]))
     torch.testing.assert_close(topk, local_topk)
 

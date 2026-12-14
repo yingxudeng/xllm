@@ -226,6 +226,11 @@ def cp_zero_fill_local_rows(x: torch.Tensor, ctx: CpContext, *, leading_seq_dim:
     return x.masked_fill(~_shard_valid_mask_view(x, ctx, row_dim=1 if leading_seq_dim else 0), 0)
 
 
+def cp_real_query_rows(ctx: CpContext) -> torch.Tensor:
+    """Return the global row indices owned by this rank in local segment order."""
+    return ctx.shard_index.index_select(0, ctx.query_index)
+
+
 def cp_shard_positions(positions: torch.Tensor, ctx: CpContext) -> torch.Tensor:
     """Shard 1-D position ids; padding positions become 0."""
     local = positions.index_select(0, ctx.shard_gather_index)

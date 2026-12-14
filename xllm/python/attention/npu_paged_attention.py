@@ -1070,6 +1070,9 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         layer: Attention,
         topk: torch.Tensor | None = None,
         cache_is_preprocessed: bool = False,
+        cp_local_output: bool = False,
+        cp_local_query: bool = False,
+        cp_local_topk: bool = False,
     ) -> torch.Tensor:
         """Absorbed-MLA attention. Returns [T, H, kv_lora]; caller bmm's W_UV."""
         metadata = self._metadata
@@ -1093,10 +1096,16 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             )
 
         cp_context = get_forward_context().cp_context
+        if cp_local_output and (cp_context is None or not layer.supports_cp_nope_prefill):
+            raise ValueError("CP-local MLA output requires CP NoPE attention")
+        if cp_local_query and not cp_local_output:
+            raise ValueError("CP-local MLA queries require CP-local output")
+        if cp_local_topk and not cp_local_output:
+            raise ValueError("CP-local MLA indices require CP-local output")
         if cp_context is not None and layer.supports_cp_nope_prefill:
-            # GLM-5 Next restores the fresh-Prefill rows before entering its
-            # NoPE DSA island, so the backend writes and attends the complete
-            # logical stream once, then the model reshards the output.
+            # NoPE DSA under CP prefill writes the global latent cache once,
+            # attends only this rank's real query rows, and returns either its
+            # padded CP-local layout or the global layout.
             if cache_is_preprocessed:
                 raise RuntimeError("CP prefill does not support preprocessed MLA cache inputs")
             if topk is None:
@@ -1114,16 +1123,16 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 nope_cache,
                 nope_cache,
             )
-            # glm5_next currently requires kv_split_size=1, making this an
-            # identity while preserving the uniform metadata-driven boundary.
             attention_nope, block_table = self._materialize_cp_cache(nope_cache, metadata, cp_context)
-            return self._mla_sparse(
+            return self._mla_cp_partitioned_query(
                 q_latent,
-                None,
-                attention_nope,
-                None,
                 topk,
+                attention_nope,
                 block_table,
+                cp_context,
+                local_output=cp_local_output,
+                local_query=cp_local_query,
+                local_topk=cp_local_topk,
             )
 
         if cp_context is None:
@@ -1235,12 +1244,42 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 attention_nope,
                 attention_rope,
             )
-        query_index = cp_context.query_index
-        segment_sequences = cp_context.segment_seq_indices
-        q_real = q_latent.index_select(0, query_index).contiguous()
-        q_pe_real = q_pe.index_select(0, query_index).contiguous()
-        topk_real = topk.index_select(0, query_index).contiguous()
-        local_block_table = block_table.index_select(0, segment_sequences).contiguous()
+        return self._mla_cp_sparse_scatter(
+            q_latent,
+            q_pe,
+            attention_nope,
+            attention_rope,
+            topk,
+            block_table,
+            cp_context,
+            cp_context.query_index,
+        )
+
+    def _mla_cp_sparse_scatter(
+        self,
+        q_latent: torch.Tensor,
+        q_pe: torch.Tensor | None,
+        attention_nope: torch.Tensor,
+        attention_rope: torch.Tensor | None,
+        topk: torch.Tensor,
+        block_table: torch.Tensor,
+        cp_context: CpContext,
+        rows: torch.Tensor,
+        *,
+        local_output: bool = False,
+        local_query: bool = False,
+        local_topk: bool = False,
+    ) -> torch.Tensor:
+        """Run sparse MLA over this rank's real CP query rows and scatter back."""
+        output_shape = (cp_context.total_local, *q_latent.shape[1:]) if local_output else q_latent.shape
+        if rows.numel() == 0:
+            return q_latent.new_zeros(output_shape)
+        query_rows = cp_context.query_index if local_query else rows
+        q_real = q_latent.index_select(0, query_rows).contiguous()
+        q_pe_real = q_pe.index_select(0, rows).contiguous() if q_pe is not None else None
+        topk_rows = cp_context.query_index if local_topk else rows
+        topk_real = topk.index_select(0, topk_rows).contiguous()
+        local_block_table = block_table.index_select(0, cp_context.segment_seq_indices).contiguous()
         output = self._mla_sparse(
             q_real,
             q_pe_real,
@@ -1251,9 +1290,38 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             actual_seq_q=cp_context.q_cu_seqlens_tensor,
             actual_seq_kv=cp_context.segment_kv_seq_lens_tensor,
         )
-        local_output = q_latent.new_zeros(q_latent.shape)
-        local_output.index_copy_(0, query_index, output)
-        return local_output
+        output_rows = cp_context.query_index if local_output else rows
+        scattered = q_latent.new_zeros(output_shape)
+        scattered.index_copy_(0, output_rows, output)
+        return scattered
+
+    def _mla_cp_partitioned_query(
+        self,
+        q_latent: torch.Tensor,
+        topk: torch.Tensor,
+        attention_nope: torch.Tensor,
+        block_table: torch.Tensor,
+        cp_context: CpContext,
+        *,
+        local_output: bool = False,
+        local_query: bool = False,
+        local_topk: bool = False,
+    ) -> torch.Tensor:
+        """Sparse NoPE MLA over only this rank's real CP query rows."""
+        real_rows = cp_context.shard_index.index_select(0, cp_context.query_index)
+        return self._mla_cp_sparse_scatter(
+            q_latent,
+            None,
+            attention_nope,
+            None,
+            topk,
+            block_table,
+            cp_context,
+            real_rows,
+            local_output=local_output,
+            local_query=local_query,
+            local_topk=local_topk,
+        )
 
     def mla_preprocess_context(
         self,

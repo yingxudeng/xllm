@@ -68,7 +68,9 @@ from xllm.python.layers.moe_parallel import (
 )
 from xllm.python.layers.qlinear import QLinear
 from xllm.python.model_executor.cp_utils import (
+    CpContext,
     cp_merge_rows,
+    cp_real_query_rows,
     cp_shard_positions,
     cp_shard_rows,
     cp_zero_fill_local_rows,
@@ -682,11 +684,27 @@ class Glm5NextIndexer(nn.Module):
         self.wk.weight.data = self._wk_weights_weight[: self.head_dim]
         self.weights_proj.weight.data = self._wk_weights_weight[self.head_dim :]
 
-    def _project_key_weights(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if self._wk_weights_weight is None:
-            return self.wk(hidden_states), self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype))
-        projected = F.linear(hidden_states, self._wk_weights_weight)
-        return projected.split((self.head_dim, self.n_heads), dim=-1)
+    @property
+    def topk_output_width(self) -> int:
+        """Width of the topk output last dim, including always-selected tail slots."""
+        return self.topk + (self.index_kpool - 1 if self.index_kpool_always_select_tail else 0)
+
+    def _project_key_weights(
+        self, hidden_states: torch.Tensor, query_rows: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if query_rows is None:
+            if self._wk_weights_weight is None:
+                return self.wk(hidden_states), self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype))
+            projected = F.linear(hidden_states, self._wk_weights_weight)
+            return projected.split((self.head_dim, self.n_heads), dim=-1)
+        # Under CP, head weights only score this rank's local query rows while
+        # key projections still cover the global stream for replicated cache updates.
+        flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+        local_hidden = flat.index_select(0, query_rows)
+        local_weights = self.weights_proj(local_hidden.to(self.weights_proj.weight.dtype))
+        weights = local_weights.new_zeros((flat.shape[0], self.n_heads))
+        weights.index_copy_(0, query_rows, local_weights)
+        return self.wk(hidden_states), weights.reshape(*hidden_states.shape[:-1], self.n_heads)
 
     def get_pooled_states(self, packed_states: torch.Tensor, key_valid: torch.Tensor):
         pool_keys, pool_indices, pool_valid = _kpool_pooled_states(
@@ -723,27 +741,78 @@ class Glm5NextIndexer(nn.Module):
         attention_mask: torch.Tensor,
         pool_cache: torch.Tensor,
         pool_block_table: torch.Tensor,
+        query_positions: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         if pool_cache.dtype != query.dtype:
             return None
         rate = self.index_kpool
-        token_count = kv_seq_lens.reshape(-1).to(torch.int32)
+        batch_size, query_len = query.shape[:2]
+        if query_len == 1:
+            fused_query = query
+            fused_weights = weights
+            token_count = kv_seq_lens.reshape(-1).to(torch.int32)
+            fused_block_table = pool_block_table
+        elif query_positions is not None and query_positions.shape == (batch_size, query_len):
+            fused_query = query.reshape(batch_size * query_len, 1, *query.shape[2:])
+            fused_weights = weights.reshape(batch_size * query_len, 1, *weights.shape[2:])
+            token_count = (query_positions.reshape(-1) + 1).to(torch.int32)
+            token_count = torch.where(attention_mask.reshape(-1), token_count, torch.zeros_like(token_count))
+            fused_block_table = (
+                pool_block_table[:, None, :].expand(batch_size, query_len, -1).reshape(batch_size * query_len, -1)
+            )
+        else:
+            fused_query = query
+            fused_weights = weights
+            token_count = kv_seq_lens.reshape(-1).to(torch.int32)
+            fused_block_table = pool_block_table
+
+        valid_rows = None
+        if not in_acl_graph() and fused_query.shape[1] == 1 and not bool(attention_mask.all().item()):
+            # Keep padded eager batches on the fused kernel by compacting valid
+            # query rows and restoring sentinel -1 rows afterward.
+            valid_rows = attention_mask.reshape(-1).nonzero(as_tuple=True)[0]
+            if valid_rows.numel() == 0:
+                return torch.full(
+                    (batch_size, query_len, self.topk_output_width),
+                    -1,
+                    dtype=torch.long,
+                    device=query.device,
+                )
+            fused_query = fused_query.index_select(0, valid_rows)
+            fused_weights = fused_weights.index_select(0, valid_rows)
+            token_count = token_count.index_select(0, valid_rows)
+            fused_block_table = fused_block_table.index_select(0, valid_rows)
+
+        pool_tail_k = torch.remainder(token_count, rate).to(torch.int32).contiguous()
+        actual_seq_k = torch.div(token_count, rate, rounding_mode="floor").to(torch.int32).contiguous()
+        kernel_tail_k = pool_tail_k if self.index_kpool_always_select_tail else torch.zeros_like(pool_tail_k)
         indices, _ = kernels.pool_key_indexer(
-            query,
+            fused_query,
             pool_cache,
-            weights,
-            torch.remainder(token_count, rate),
+            fused_weights,
+            kernel_tail_k,
             self.topk,
             rate,
             return_value=False,
-            actual_seq_k=torch.div(token_count, rate, rounding_mode="floor"),
-            block_table=pool_block_table.to(dtype=torch.int32),
+            actual_seq_k=actual_seq_k,
+            block_table=fused_block_table.to(dtype=torch.int32),
             layout_k="PA_BBND",
+            sparse_indices_mode=1 if fused_query.shape[1] == 1 else 0,
         )
-        indices = indices.reshape(*query.shape[:2], -1)
-        if self.index_kpool_always_select_tail and query.shape[1] > 1:
-            query_width = query.shape[1]
-            visible = (token_count[:, None] + torch.arange(1 - query_width, 1, device=query.device)).clamp_min_(0)
+        output_width = self.topk_output_width
+        if valid_rows is not None:
+            compact = indices.reshape(valid_rows.numel(), -1)[..., :output_width].long()
+            restored = torch.full(
+                (batch_size * query_len, output_width),
+                -1,
+                dtype=torch.long,
+                device=query.device,
+            )
+            restored.index_copy_(0, valid_rows, compact)
+            return restored.reshape(batch_size, query_len, output_width)
+        indices = indices.reshape(batch_size, query_len, -1)
+        if fused_query.shape[1] > 1 and self.index_kpool_always_select_tail:
+            visible = (token_count[:, None] + torch.arange(1 - query_len, 1, device=query.device)).clamp_min_(0)
             tail_start = torch.div(visible, rate, rounding_mode="floor") * rate
             offsets = torch.arange(rate - 1, device=query.device)
             tail = tail_start[..., None] + offsets
@@ -752,9 +821,95 @@ class Glm5NextIndexer(nn.Module):
             destination = tail_start.clamp(max=self.topk)[..., None] + offsets
             indices = scored.scatter_(-1, destination, tail.to(indices.dtype))
         else:
-            output_width = self.topk + (rate - 1 if self.index_kpool_always_select_tail else 0)
             indices = indices[..., :output_width]
         return indices.masked_fill(~attention_mask[..., None], -1).long()
+
+    def _select_topk_fused_cp_paged(
+        self,
+        qr: torch.Tensor,
+        weights: torch.Tensor,
+        positions: torch.Tensor,
+        query_rows: torch.Tensor,
+        pool_cache: torch.Tensor,
+        pool_block_table: torch.Tensor,
+        cp_context: CpContext,
+        full_num_tokens: int,
+        *,
+        local_output: bool = False,
+    ) -> torch.Tensor:
+        """Score only this CP rank's contiguous segments via causal TND pool_key_indexer."""
+        if query_rows.numel() == 0:
+            out_rows = cp_context.total_local if local_output else full_num_tokens
+            return torch.full((out_rows, 1, self.topk_output_width), -1, dtype=torch.int32, device=qr.device)
+        context = get_forward_context()
+        key = (Glm5NextIndexer._select_topk_fused_cp_paged, self.index_kpool)
+        if key not in context.layer_shared_cache:
+            query_ends = cp_context.q_cu_seqlens
+            kv_lengths = cp_context.segment_kv_seq_lens
+            device = qr.device
+            context.layer_shared_cache[key] = (
+                torch.tensor([*query_ends, query_ends[-1] + 1], dtype=torch.int32, pin_memory=device.type == "npu").to(
+                    device, non_blocking=True
+                ),
+                torch.tensor(
+                    [length // self.index_kpool for length in kv_lengths] + [1],
+                    dtype=torch.int32,
+                    pin_memory=device.type == "npu",
+                ).to(device, non_blocking=True),
+                torch.tensor(
+                    [length % self.index_kpool for length in kv_lengths] + [0],
+                    dtype=torch.int32,
+                    pin_memory=device.type == "npu",
+                ).to(device, non_blocking=True),
+                positions.reshape(-1).index_select(0, query_rows),
+                torch.arange(self.index_kpool - 1, device=device),
+            )
+        query_ends, pool_lengths, tails, local_positions, tail_columns = context.layer_shared_cache[key]
+        local_qr = qr.reshape(-1, qr.shape[-1]).index_select(0, query_rows)
+        query = self.wq_b(local_qr).reshape(-1, self.n_heads, self.head_dim)
+        local_weights = (weights.reshape(-1, self.n_heads).index_select(0, query_rows) * (self.n_heads**-0.5)).to(
+            query.dtype
+        )
+        # Pad one dummy query row with nonempty history to guard CANN TND tail init.
+        query = F.pad(query, (0, 0, 0, 0, 0, 1))
+        local_weights = F.pad(local_weights, (0, 0, 0, 1))
+        tables = pool_block_table.index_select(0, cp_context.segment_seq_indices)
+        tables = F.pad(tables, (0, 0, 0, 1)).clamp_min(0).to(torch.int32).contiguous()
+        indices, _ = kernels.pool_key_indexer(
+            query,
+            pool_cache,
+            local_weights,
+            tails,
+            self.topk,
+            self.index_kpool,
+            actual_seq_q=query_ends,
+            actual_seq_k=pool_lengths,
+            block_table=tables,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            sparse_indices_mode=0,
+        )
+        indices = indices[: query_rows.numel()]
+        if self.index_kpool_always_select_tail:
+            # Replace segment-end TND tail with each query's exact causal tail.
+            indices[:, self.topk :] = -1
+            tail_start = torch.div(local_positions + 1, self.index_kpool, rounding_mode="floor") * self.index_kpool
+            tail_values = torch.where(
+                tail_columns[None] < (local_positions + 1 - tail_start)[:, None],
+                tail_start[:, None] + tail_columns[None],
+                -1,
+            ).to(indices.dtype)
+            tail_offsets = tail_start.clamp(max=self.topk)[:, None] + tail_columns[None]
+            indices.scatter_(1, tail_offsets, tail_values)
+        indices = indices[:, : self.topk_output_width]
+        if local_output and query_rows.numel() == cp_context.total_local:
+            return indices.unsqueeze(1)
+        output_rows = cp_context.query_index if local_output else query_rows
+        output_tokens = cp_context.total_local if local_output else full_num_tokens
+        scattered = torch.full((output_tokens, 1, self.topk_output_width), -1, dtype=torch.int32, device=qr.device)
+        scattered.index_copy_(0, output_rows, indices.unsqueeze(1))
+        return scattered
 
     def select_topk(
         self,
@@ -823,7 +978,6 @@ class Glm5NextIndexer(nn.Module):
         )
         if (
             self.index_kpool_compress
-            and not is_varlen
             and q.device.type == "npu"
             and kernels.supports_pool_key_indexer(self.head_dim, self.topk, self.index_kpool)
             and pool_cache is not None
@@ -837,6 +991,7 @@ class Glm5NextIndexer(nn.Module):
                 attention_mask,
                 pool_cache,
                 pool_block_table,
+                query_positions=query_positions,
             )
             if fused_indices is not None:
                 return fused_indices
@@ -984,6 +1139,9 @@ class Glm5NextIndexer(nn.Module):
         ctx: MlaIndexContext,
         layer: Attention,
         backend,
+        *,
+        query_rows: torch.Tensor | None = None,
+        cp_local_output: bool = False,
     ) -> torch.Tensor:
         """Update the selected KPool layout and return SFA token indices."""
         batch_size, seq_len = hidden_states.shape[:2]
@@ -1023,7 +1181,7 @@ class Glm5NextIndexer(nn.Module):
             cache[_KPOOL_LAYOUT_CACHE_KEY] = q_lens
         kpool_block_table = ctx.block_table
         kpool_kv_lens = ctx.actual_seq_kv.reshape(-1)
-        key, weights = self._project_key_weights(hidden_states)
+        key, weights = self._project_key_weights(hidden_states, query_rows=query_rows)
         if self.index_kpool_compress:
             raw_k, gate_scores = self.get_kpool_states(hidden_states, key)
             if uses_compressed_tail:
@@ -1095,6 +1253,29 @@ class Glm5NextIndexer(nn.Module):
             # kPool index cache is unquantized (no scale side-channel).
             ctx.update_index_cache(packed.reshape(num_tokens, -1), None)
 
+        cp_context = getattr(forward_context, "cp_context", None)
+        if (
+            query_rows is not None
+            and cp_context is not None
+            and pool_cache is not None
+            and pool_cache.dtype == qr.dtype
+            and not in_acl_graph()
+            and self.index_kpool_compress
+            and qr.device.type == "npu"
+            and kernels.supports_pool_key_indexer(self.head_dim, self.topk, self.index_kpool)
+        ):
+            return self._select_topk_fused_cp_paged(
+                qr,
+                weights,
+                positions,
+                query_rows,
+                pool_cache,
+                kpool_block_table,
+                cp_context,
+                num_tokens,
+                local_output=cp_local_output,
+            )
+
         packed_history = backend.gather_index_history(layer) if pool_cache is None else None
         max_q = max(q_lens)
         is_varlen = max_q * num_seqs != num_tokens
@@ -1165,7 +1346,10 @@ class Glm5NextIndexer(nn.Module):
         )
         if is_varlen:
             topk_indices = topk_indices[valid]
-        return topk_indices.reshape(num_tokens, 1, -1).to(torch.int32)
+        topk_indices = topk_indices.reshape(num_tokens, 1, -1).to(torch.int32)
+        if cp_local_output and cp_context is not None:
+            return cp_shard_rows(topk_indices.reshape(num_tokens, -1), cp_context).view(cp_context.total_local, 1, -1)
+        return topk_indices
 
 
 # ---------------------------------------------------------------------------
@@ -1366,13 +1550,8 @@ class Glm5NextMlaAttention(Attention):
                     device=hidden_states.device,
                 )
                 forward_context.layer_shared_cache[_CP_ATTENTION_MASK_KEY] = attention_mask
-            # Only shared-indexer layers consume top-k rows produced on the
-            # preceding CP-sharded layer; full indexers compute their own rows.
-            if self.indexer is None and prev_topk_indices is not None:
-                prev_topk_indices = cp_merge_rows(
-                    prev_topk_indices.reshape(prev_topk_indices.shape[0], -1),
-                    cp_context,
-                )
+            # Shared-indexer layers reuse the preceding layer's CP-local top-k rows
+            # directly without all-gathering across CP ranks.
 
         num_tokens = hidden_states.shape[0] * hidden_states.shape[1]
         hidden = hidden_states.view(num_tokens, -1)
@@ -1382,13 +1561,31 @@ class Glm5NextMlaAttention(Attention):
         topk = None
         if self.indexer is not None:
             ctx = backend.mla_index_context(self)
-            topk = self.indexer.select_qli(hidden_states, q_c, position_ids, attention_mask, ctx, self, backend)
+            query_rows = None
+            if cp_context is not None:
+                query_key = (cp_real_query_rows, "glm5_next_indexer")
+                if query_key not in forward_context.layer_shared_cache:
+                    forward_context.layer_shared_cache[query_key] = cp_real_query_rows(cp_context)
+                query_rows = forward_context.layer_shared_cache[query_key]
+            topk = self.indexer.select_qli(
+                hidden_states,
+                q_c,
+                position_ids,
+                attention_mask,
+                ctx,
+                self,
+                backend,
+                query_rows=query_rows,
+                cp_local_output=cp_context is not None,
+            )
         else:
             if prev_topk_indices is None:
                 raise ValueError("Shared DSA layers require top-k indices from a previous full indexer layer.")
-            topk = prev_topk_indices.reshape(num_tokens, 1, -1).to(torch.int32)
+            topk_tokens = cp_context.total_local if cp_context is not None else num_tokens
+            topk = prev_topk_indices.reshape(topk_tokens, 1, -1).to(torch.int32)
 
-        q = self.q_b_proj(q_c).view(num_tokens, self.num_heads_local, self.qk_head_dim)
+        q_input = cp_shard_rows(q_c, cp_context) if cp_context is not None else q_c
+        q = self.q_b_proj(q_input).view(-1, self.num_heads_local, self.qk_head_dim)
         q_nope = q.narrow(-1, 0, self.qk_nope_head_dim)
         q_latent = torch.bmm(q_nope.transpose(0, 1), self.W_UK).transpose(0, 1)
 
@@ -1396,17 +1593,23 @@ class Glm5NextMlaAttention(Attention):
         k_latent = self.kv_a_layernorm(k_latent_raw)
         k_latent_3d = k_latent.view(num_tokens, 1, self.kv_lora_rank)
 
-        attn_out = backend.execute_mla(q_latent, None, k_latent_3d, None, self, topk=topk)
-        if cp_context is not None:
-            attn_out = cp_shard_rows(
-                attn_out.reshape(num_tokens, self.num_heads_local, self.kv_lora_rank),
-                cp_context,
+        if cp_context is None:
+            attn_out = backend.execute_mla(q_latent, None, k_latent_3d, None, self, topk=topk)
+        else:
+            attn_out = backend.execute_mla(
+                q_latent,
+                None,
+                k_latent_3d,
+                None,
+                self,
+                topk=topk,
+                cp_local_output=True,
+                cp_local_query=True,
+                cp_local_topk=True,
             )
         v_full = torch.bmm(attn_out.transpose(0, 1), self.W_UV).transpose(0, 1)
         v_full = v_full.reshape(attn_out.shape[0], self.num_heads_local * self.v_head_dim)
         o = self.o_proj(v_full)
-        if cp_context is not None:
-            topk = cp_shard_rows(topk.reshape(num_tokens, -1), cp_context).view(cp_context.total_local, 1, -1)
         if output_layout is not None:
             # Zero before reduce-scatter; the all-reduce path must zero after
             # it because the reduction writes padding rows.
@@ -2400,9 +2603,13 @@ class Glm5NextModel(nn.Module):
         if input_layout is not None:
             h = input_layout.gather(h)
         if cp_context is not None:
-            h = cp_merge_rows(h, cp_context)
             if aux_hidden_buffer is not None:
-                aux_hidden_buffer = cp_merge_rows(aux_hidden_buffer, cp_context)
+                width = h.shape[-1]
+                fused = cp_merge_rows(torch.cat([h, aux_hidden_buffer], dim=-1), cp_context)
+                h = fused[..., :width]
+                aux_hidden_buffer = fused[..., width:]
+            else:
+                h = cp_merge_rows(h, cp_context)
         return self.aux_hidden_capture.finalize(h, aux_hidden_buffer)
 
 
