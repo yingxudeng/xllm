@@ -28,6 +28,7 @@ from xllm.python.layers.qwen3_5.common import (
     PartialRotaryEmbedding,
     Qwen3_5AttentionConfig,
 )
+from xllm.python.model_executor.forward_context import in_acl_graph
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
 
@@ -133,5 +134,9 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
             key.view(num_tokens, self.kv_size),
             value.view(num_tokens, self.kv_size),
         )
-        output = output * torch.sigmoid_(gate.view(num_tokens, self.q_size))
+        gate_view = gate.view(num_tokens, self.q_size)
+        if output.device.type == "npu" and in_acl_graph() and output.numel() >= 4096:
+            output = kernels.fused_sigmoid_mul(output, gate_view)
+        else:
+            output = output * torch.sigmoid_(gate_view)
         return self.o_proj(output)
