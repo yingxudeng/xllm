@@ -2097,6 +2097,42 @@ TEST(RequestRegionBinderTest, RejectsOutOfRangeNonContiguousResourceIds) {
   EXPECT_TRUE(regions.empty());
 }
 
+TEST(ReshardPlannerTest, CoalescesAdjacentHeadSpansBeforeEncodingTokenStrides) {
+  // Prefill TP=2 (8 heads/rank) -> Decode TP=4 (4 heads/rank) over 16 heads:
+  // all 4 shared heads per token row are contiguous in logical, local, and
+  // remote layouts and must coalesce into one strided template rather than
+  // expanding 4 per-head templates on every request bind.
+  const WorkerCacheLayoutManifest source = make_head_manifest(
+      /*tp_rank=*/0, /*tp_size=*/2, /*global_heads=*/16, 3, "source");
+  const WorkerCacheLayoutManifest destination = make_head_manifest(
+      /*tp_rank=*/1, /*tp_size=*/4, /*global_heads=*/16, 17, "destination");
+  ReshardPlanTemplate plan;
+  const Status planned =
+      ReshardPlanner().build_outgoing_plan(source, destination, &plan);
+  ASSERT_TRUE(planned.ok()) << planned.message();
+  ASSERT_EQ(plan.regions.size(), 1U);
+  EXPECT_EQ(plan.regions[0].bytes_per_region, 4U);
+  EXPECT_EQ(plan.regions[0].repeat_count, kTokenCount);
+  EXPECT_EQ(plan.regions[0].local_offset_in_resource, 4U);
+  EXPECT_EQ(plan.regions[0].remote_offset_in_resource, 0U);
+  EXPECT_EQ(plan.regions[0].local_stride, 8U);
+  EXPECT_EQ(plan.regions[0].remote_stride, 4U);
+
+  KVTransferMapping mapping;
+  mapping.group_id = 7;
+  mapping.local_ids = {0, 2};
+  mapping.remote_ids = {1, 3};
+  std::vector<ByteRegion> bound;
+  ASSERT_TRUE(RequestRegionBinder()
+                  .bind(plan, {mapping}, CacheNamespace::MAIN, 0, &bound)
+                  .ok());
+  // Each block has kTokenCount=3 tokens of 4 contiguous head bytes.
+  ASSERT_EQ(bound.size(), 2U * kTokenCount);
+  for (const ByteRegion& region : bound) {
+    EXPECT_EQ(region.length, 4U);
+  }
+}
+
 }  // namespace
 
 }  // namespace xllm
