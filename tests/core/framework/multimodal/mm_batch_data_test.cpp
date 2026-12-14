@@ -21,6 +21,8 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "core/util/tensor_helper.h"
+
 namespace xllm {
 namespace {
 
@@ -121,6 +123,47 @@ TEST(MMBatchDataTest, ScalarAndIncompatibleInputsRemainTensorLists) {
   ASSERT_EQ(crops->size(), 2);
   EXPECT_TRUE(torch::equal(crops->front(), torch::ones({2, 3})));
   EXPECT_TRUE(torch::equal(crops->back(), torch::zeros({1, 4})));
+}
+
+TEST(MMBatchDataTest, SafeConcatShortCircuitsSingleContiguousTensor) {
+  const auto single = torch::arange(12, torch::kFloat32).reshape({3, 4});
+  torch::Tensor out;
+  ASSERT_TRUE(safe_concat({single}, out));
+  EXPECT_EQ(out.data_ptr(), single.data_ptr());
+  EXPECT_TRUE(torch::equal(out, single));
+
+  const auto strided = single.transpose(0, 1);
+  ASSERT_FALSE(strided.is_contiguous());
+  torch::Tensor out_strided;
+  ASSERT_TRUE(safe_concat({strided}, out_strided));
+  EXPECT_TRUE(out_strided.is_contiguous());
+  EXPECT_TRUE(torch::equal(out_strided, strided));
+}
+
+TEST(MMBatchDataTest, EmptyBatchResetsState) {
+  MMBatchData batch({make_image(torch::ones({2, 3}))});
+  ASSERT_TRUE(batch.valid());
+  batch.batch({});
+  EXPECT_FALSE(batch.valid());
+  EXPECT_FALSE(batch.has("pixel_values"));
+  EXPECT_TRUE(batch.mm_data_vec().empty());
+}
+
+TEST(MMBatchDataTest, ToDeduplicatesSharedTensorsAcrossDataAndItems) {
+  const auto shared = torch::arange(16, torch::kFloat32).reshape({4, 4});
+  MMBatchData batch({make_image(shared), make_image(shared)});
+  batch.replace({{"pixel_values", shared}});
+  batch.to(torch::Device(torch::kCPU));
+
+  const auto gathered = batch.get<torch::Tensor>("pixel_values");
+  ASSERT_TRUE(gathered.has_value());
+  ASSERT_EQ(batch.mm_data_vec().size(), 2);
+  const auto& item0 = std::get<torch::Tensor>(
+      batch.mm_data_vec()[0].items<MMItemVec>()[0].data().at("pixel_values"));
+  const auto& item1 = std::get<torch::Tensor>(
+      batch.mm_data_vec()[1].items<MMItemVec>()[0].data().at("pixel_values"));
+  EXPECT_EQ(gathered->unsafeGetTensorImpl(), item0.unsafeGetTensorImpl());
+  EXPECT_EQ(item0.unsafeGetTensorImpl(), item1.unsafeGetTensorImpl());
 }
 
 }  // namespace

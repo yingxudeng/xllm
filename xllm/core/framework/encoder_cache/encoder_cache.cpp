@@ -52,8 +52,8 @@ void EncoderCache::insert(const XXH3Key& key, torch::Tensor embedding) {
 
   // Clone only cacheable entries; keep an independent allocation for retained
   // slices so cache ownership does not pin the full encoder output buffer.
-  torch::Tensor owned = embedding.clone();
   evict_until_fit(size);
+  torch::Tensor owned = embedding.clone();
 
   lru_keys_.push_back(key);
   entries_.emplace(key,

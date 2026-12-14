@@ -43,14 +43,37 @@ std::pair<int32_t, int32_t> compute_emb_range(int32_t start_pos,
   if (!mask.defined() || mask.numel() == 0) {
     return {start_pos, end_pos};
   }
-  auto mask_cpu = mask.to(torch::kCPU);
-  auto upto_start_pos =
-      mask_cpu.slice(/*dim*/ 0, /*start*/ 0, /*end*/ start_pos)
+  torch::Tensor mask_cpu = mask.device().is_cpu() ? mask : mask.to(torch::kCPU);
+  if (mask_cpu.scalar_type() == torch::kBool) {
+    if (!mask_cpu.is_contiguous()) {
+      mask_cpu = mask_cpu.contiguous();
+    }
+    const bool* data = mask_cpu.data_ptr<bool>();
+    const int64_t numel = mask_cpu.numel();
+    const int64_t clamped_start =
+        std::clamp(static_cast<int64_t>(start_pos), int64_t{0}, numel);
+    const int64_t clamped_end =
+        std::clamp(static_cast<int64_t>(end_pos), clamped_start, numel);
+    int32_t upto_start_pos = 0;
+    for (int64_t i = 0; i < clamped_start; ++i) {
+      upto_start_pos += static_cast<int32_t>(data[i]);
+    }
+    int32_t upto_end_pos = upto_start_pos;
+    for (int64_t i = clamped_start; i < clamped_end; ++i) {
+      upto_end_pos += static_cast<int32_t>(data[i]);
+    }
+    return {upto_start_pos, upto_end_pos};
+  }
+  int32_t upto_start_pos =
+      start_pos == 0 ? 0
+                     : mask_cpu.slice(/*dim=*/0, /*start=*/0, /*end=*/start_pos)
+                           .sum()
+                           .item<int32_t>();
+  int32_t upto_end_pos =
+      upto_start_pos +
+      mask_cpu.slice(/*dim=*/0, /*start=*/start_pos, /*end=*/end_pos)
           .sum()
           .item<int32_t>();
-  auto upto_end_pos = mask_cpu.slice(/*dim*/ 0, /*start*/ 0, /*end*/ end_pos)
-                          .sum()
-                          .item<int32_t>();
   return {upto_start_pos, upto_end_pos};
 }
 
@@ -383,7 +406,7 @@ bool EncoderEmbeddingGatherVisitor::finish(MMBatchData& mm_data) {
   if (audio_mask_.defined()) {
     data["audio|mask"] = audio_mask_;
   }
-  mm_data.replace(data);
+  mm_data.replace(std::move(data));
   return true;
 }
 

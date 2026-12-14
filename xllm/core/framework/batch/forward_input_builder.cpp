@@ -747,11 +747,18 @@ ForwardInput ForwardInputBuilder::build_forward_input() {
 #endif
 
   if (options_.is_multimodal) {
-    std::vector<MMData> batch_mm_data_vec = mm_data_vec_;
-    batch_mm_data_vec.insert(batch_mm_data_vec.end(),
-                             state_.scheduled_mm_data_vec.begin(),
-                             state_.scheduled_mm_data_vec.end());
-    input_params.multimodal->mm_data.batch(batch_mm_data_vec);
+    const size_t num_multimodal_slots =
+        mm_data_vec_.size() + state_.scheduled_mm_data_vec.size();
+    if (num_multimodal_slots > 0) {
+      std::vector<MMData> batch_mm_data_vec;
+      batch_mm_data_vec.reserve(num_multimodal_slots);
+      batch_mm_data_vec.insert(
+          batch_mm_data_vec.end(), mm_data_vec_.begin(), mm_data_vec_.end());
+      for (auto& slot : state_.scheduled_mm_data_vec) {
+        batch_mm_data_vec.emplace_back(std::move(slot));
+      }
+      input_params.multimodal->mm_data.batch(std::move(batch_mm_data_vec));
+    }
   }
 
   util::pad_2d_vector(state_.block_tables_vec, /*pad_value=*/0);

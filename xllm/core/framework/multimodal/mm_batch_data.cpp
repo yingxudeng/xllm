@@ -87,13 +87,34 @@ void MMBatchData::get(const MMKey& key, std::vector<torch::Tensor>& vec) const {
 }
 
 namespace {
-void move_dict_to_device(MMDict& dict, const torch::Device& device) {
+using MovedTensorMap = std::unordered_map<const void*, torch::Tensor>;
+
+torch::Tensor move_tensor_dedup(const torch::Tensor& tensor,
+                                const torch::Device& device,
+                                MovedTensorMap& moved_tensors) {
+  if (!tensor.defined() || tensor.device().is_meta()) {
+    return tensor;
+  }
+  const void* impl = tensor.unsafeGetTensorImpl();
+  auto it = moved_tensors.find(impl);
+  if (it != moved_tensors.end()) {
+    return it->second;
+  }
+  torch::Tensor moved = safe_to(tensor, device, true);
+  moved_tensors.emplace(impl, moved);
+  return moved;
+}
+
+void move_dict_to_device(MMDict& dict,
+                         const torch::Device& device,
+                         MovedTensorMap& moved_tensors) {
   for (auto& [key, value] : dict) {
     if (std::holds_alternative<torch::Tensor>(value)) {
-      value = safe_to(std::get<torch::Tensor>(value), device, true);
+      value = move_tensor_dedup(
+          std::get<torch::Tensor>(value), device, moved_tensors);
     } else if (std::holds_alternative<std::vector<torch::Tensor>>(value)) {
       for (auto& tensor : std::get<std::vector<torch::Tensor>>(value)) {
-        tensor = safe_to(tensor, device, true);
+        tensor = move_tensor_dedup(tensor, device, moved_tensors);
       }
     }
   }
@@ -101,18 +122,19 @@ void move_dict_to_device(MMDict& dict, const torch::Device& device) {
 }  // namespace
 
 void MMBatchData::to(const torch::Device& device) {
+  MovedTensorMap moved_tensors;
   if (!aggregation_) {
-    move_dict_to_device(data_, device);
+    move_dict_to_device(data_, device, moved_tensors);
   }
 
   // Item-backed dictionaries are derived again after moving their sources.
   for (auto& mm_data : mm_datas_) {
     if (mm_data.hold<MMItemVec>()) {
       for (auto& item : mm_data.items<MMItemVec>()) {
-        move_dict_to_device(item.mutable_data(), device);
+        move_dict_to_device(item.mutable_data(), device, moved_tensors);
       }
     } else if (mm_data.hold<MMDict>()) {
-      move_dict_to_device(mm_data.items<MMDict>(), device);
+      move_dict_to_device(mm_data.items<MMDict>(), device, moved_tensors);
     }
   }
   if (aggregation_) {
@@ -129,6 +151,12 @@ MMBatchData MMBatchData::to(const MMBatchData& mm_data,
 
 void MMBatchData::batch(std::vector<MMData> mm_datas) {
   mm_datas_ = std::move(mm_datas);
+  if (mm_datas_.empty()) {
+    type_ = MMType::NONE;
+    data_.clear();
+    aggregation_.reset();
+    return;
+  }
   CollectMMDataTensorVisitor visitor;
   this->foreach (static_cast<MMData::IVisitor&>(visitor));
 
