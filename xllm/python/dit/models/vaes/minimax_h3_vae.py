@@ -337,6 +337,15 @@ class MiniMaxH3VideoDecoder(AutoencoderKLMiniMaxH3):
             decoded = self.decode(latents, return_dict=False)[0]
         if not group.is_driver:
             return None
+        if decoded.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.minimax_vae_pixels import triton_minimax_vae_decode_pixels
+            except ImportError:
+                triton_minimax_vae_decode_pixels = None
+            if triton_minimax_vae_decode_pixels is not None:
+                fused = triton_minimax_vae_decode_pixels(decoded, packed_rgb24=packed_rgb24)
+                if fused is not None:
+                    return fused
         pixel_mean = decoded.new_tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1, 1)
         pixel_std = decoded.new_tensor((0.229, 0.224, 0.225)).view(1, 3, 1, 1, 1)
         pixels = decoded.mul_(pixel_std).add_(pixel_mean).clamp_(0, 1)
@@ -348,9 +357,18 @@ class MiniMaxH3VideoDecoder(AutoencoderKLMiniMaxH3):
     def encode_reference_condition(self, pixels: torch.Tensor, seed: int = 42) -> torch.Tensor:
         mean = pixels.new_tensor(self.config.latents_mean, dtype=torch.float32).view(1, -1, 1, 1, 1)
         std = pixels.new_tensor(self.config.latents_std, dtype=torch.float32).view(1, -1, 1, 1, 1)
-        pixel_mean = pixels.new_tensor((0.485, 0.456, 0.406), dtype=torch.float32).view(1, 3, 1, 1, 1)
-        pixel_std = pixels.new_tensor((0.229, 0.224, 0.225), dtype=torch.float32).view(1, 3, 1, 1, 1)
-        normalized = (pixels.to(torch.float32).div(255.0) - pixel_mean) / pixel_std
+        normalized = None
+        if pixels.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.minimax_vae_pixels import triton_minimax_vae_encode_normalize
+            except ImportError:
+                triton_minimax_vae_encode_normalize = None
+            if triton_minimax_vae_encode_normalize is not None:
+                normalized = triton_minimax_vae_encode_normalize(pixels)
+        if normalized is None:
+            pixel_mean = pixels.new_tensor((0.485, 0.456, 0.406), dtype=torch.float32).view(1, 3, 1, 1, 1)
+            pixel_std = pixels.new_tensor((0.229, 0.224, 0.225), dtype=torch.float32).view(1, 3, 1, 1, 1)
+            normalized = (pixels.to(torch.float32).div(255.0) - pixel_mean) / pixel_std
         posterior = self.encode(normalized, return_dict=False)[0]
         generator = torch.Generator(device="cpu").manual_seed(seed)
         latent = posterior.sample(generator=generator).to(torch.float16).to(torch.float32)
