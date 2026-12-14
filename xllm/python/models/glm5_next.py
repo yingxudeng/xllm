@@ -2528,6 +2528,7 @@ class Glm5NextForCausalLM(PyModelBase):
         L.copy_replicated("model.norm.weight")
         # lm_head: ColumnParallelLinear — shard the vocab dim (dim 0).
         L.copy_shard("lm_head.weight", dim=0)
+        self.prepare_lm_head_nz()
 
     def _load_qlinear(
         self,

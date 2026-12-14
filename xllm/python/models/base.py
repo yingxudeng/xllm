@@ -128,6 +128,16 @@ class PyModelBase(nn.Module):
                 frame = rotation.to(device=projection.device, dtype=torch.float32)
                 projection.copy_((blocks @ frame).reshape_as(projection))
 
+    def prepare_lm_head_nz(self) -> bool:
+        """Pack non-tied NPU BF16/FP16 lm_head weights to Fractal-NZ after loading."""
+        from xllm.python.layers.linear import ColumnParallelLinear, maybe_pack_lm_head_nz
+
+        if not isinstance(self.lm_head, ColumnParallelLinear):
+            return False
+        embed = getattr(getattr(self, "model", None), "embed_tokens", None)
+        embed_weight = getattr(embed, "weight", None)
+        return maybe_pack_lm_head_nz(self.lm_head.weight, embed_weight)
+
     def share_lm_head(self, target: PyModelBase) -> None:
         if self.lm_head is None:
             self.lm_head = target.lm_head

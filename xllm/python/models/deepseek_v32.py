@@ -2180,6 +2180,7 @@ class DeepseekV3CausalLMBase(PyModelBase):
             loader.copy_shard("model.embed_tokens.weight", dim=1)
         self.load_decoder_weights(loader)
         model.load_remaining_weights(loader)
+        self.prepare_lm_head_nz()
 
     def load_decoder_weights(self, loader: W8A8WeightLoader) -> None:
         raise NotImplementedError

@@ -889,6 +889,7 @@ class DeepseekV41ForCausalLM(PyModelBase):
 
         loader.copy_in("model.norm.weight", norm)
         loader.copy_in("lm_head.weight", loader.shard(head, dim=0))
+        self.prepare_lm_head_nz()
 
     def _load_weights_torch(self, loader: W8A8WeightLoader) -> None:
         cfg = self.cfg

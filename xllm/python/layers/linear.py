@@ -28,6 +28,36 @@ import torch.nn as nn
 
 from xllm.python import distributed, kernels
 
+_MIN_LM_HEAD_NZ_OUT_FEATURES = 16000
+_ACL_FORMAT_FRACTAL_NZ = 29
+
+
+def maybe_pack_lm_head_nz(
+    weight: torch.Tensor,
+    embed_weight: torch.Tensor | None = None,
+    *,
+    min_out_features: int = _MIN_LM_HEAD_NZ_OUT_FEATURES,
+) -> bool:
+    """Pack a non-tied large NPU BF16/FP16 lm_head weight to Fractal-NZ in place."""
+    if (
+        weight.device.type != "npu"
+        or weight.dtype not in (torch.bfloat16, torch.float16)
+        or weight.ndim != 2
+        or weight.shape[0] < min_out_features
+        or weight.shape[1] <= 1
+    ):
+        return False
+    if embed_weight is not None and weight.data_ptr() == embed_weight.data_ptr():
+        return False
+    import torch_npu
+
+    if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"enable":
+        return False
+    if torch_npu.get_npu_format(weight.data) == _ACL_FORMAT_FRACTAL_NZ:
+        return True
+    weight.data = kernels.format_cast_nz(weight.data.contiguous())
+    return True
+
 
 class ColumnParallelLinear(nn.Module):
     """Linear sharded on the output dim (dim 0): each rank owns
@@ -65,6 +95,10 @@ class ColumnParallelLinear(nn.Module):
             self.bias = nn.Parameter(torch.empty(out_features_per_partition, dtype=dtype, device=device))
         else:
             self.register_parameter("bias", None)
+
+    def prepare_nz_weight(self, min_out_features: int = _MIN_LM_HEAD_NZ_OUT_FEATURES) -> bool:
+        """Pack large NPU BF16/FP16 column-parallel weights to Fractal-NZ in place."""
+        return maybe_pack_lm_head_nz(self.weight, min_out_features=min_out_features)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = torch.nn.functional.linear(x, self.weight, self.bias)

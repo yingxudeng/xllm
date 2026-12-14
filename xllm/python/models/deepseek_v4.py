@@ -1582,6 +1582,7 @@ class DeepseekV4ForCausalLM(PyModelBase):
 
         for name, tensor in head_weights.items():
             loader.copy_in("model." + name, tensor)
+        self.prepare_lm_head_nz()
 
     @staticmethod
     def _load_dsv4_compressor(

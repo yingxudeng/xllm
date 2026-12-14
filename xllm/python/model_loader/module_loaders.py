@@ -217,4 +217,8 @@ def load_causal_lm_weights(
             )
         else:
             raise KeyError("checkpoint output-head weight 'lm_head.weight' not found")
+        from xllm.python.layers.linear import maybe_pack_lm_head_nz
+
+        embed_weight = None if model.embed_tokens is None else model.embed_tokens.weight
+        maybe_pack_lm_head_nz(lm_head_weight, embed_weight)
     return backbone
