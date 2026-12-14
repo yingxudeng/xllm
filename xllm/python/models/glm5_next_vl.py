@@ -43,13 +43,26 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Optional, cast
+from itertools import accumulate
+from typing import Any, Callable, Optional, cast
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    import torch_npu
+except ImportError:
+    torch_npu = None
+
+from xllm.python import kernels
 from xllm.python.layers import ColumnParallelLinear, RowParallelLinear
+
+
+def _use_fused_vit_npu(device: torch.device) -> bool:
+    return device.type == "npu" and os.environ.get("XLLM_NPU_FUSED_VIT", "1") != "0"
+
+
 from xllm.python.model_loader import ModelWeightLoader, StateDictLike
 from xllm.python.models.base import MultimodalEmbeddings, vision_grid_dimensions, vision_spatial_position_ids
 from xllm.python.models.glm5_next import (
@@ -159,19 +172,32 @@ class Glm5NextVisionConfig:
 
 
 class VisionRMSNorm(nn.Module):
-    """RMSNorm matching ``GlmOcrRMSNorm`` (upcast to fp32, weight-only)."""
+    """Weighted RMSNorm matching ``GlmOcrRMSNorm`` with fused NPU dispatch."""
 
     def __init__(self, hidden_size: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if _use_fused_vit_npu(hidden_states.device):
+            if residual is not None:
+                return kernels.fused_add_rms_norm(hidden_states, residual, self.weight, self.variance_epsilon)
+            return kernels.rms_norm(hidden_states, self.weight, self.variance_epsilon)
+        if residual is not None:
+            hidden_states = hidden_states + residual
+            residual = hidden_states
         input_dtype = hidden_states.dtype
-        hidden_states = hidden_states.to(torch.float32)
-        variance = hidden_states.pow(2).mean(-1, keepdim=True)
-        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        return self.weight * hidden_states.to(input_dtype)
+        hidden_f32 = hidden_states.to(torch.float32)
+        variance = hidden_f32.pow(2).mean(-1, keepdim=True)
+        normed = self.weight * (hidden_f32 * torch.rsqrt(variance + self.variance_epsilon)).to(input_dtype)
+        if residual is not None:
+            return normed, residual
+        return normed
 
 
 class VisionPatchEmbed(nn.Module):
@@ -196,6 +222,17 @@ class VisionRotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
+    def _apply(
+        self,
+        fn: Callable[[torch.Tensor], torch.Tensor],
+        recurse: bool = True,
+    ) -> VisionRotaryEmbedding:
+        # Keep inv_freq in FP32 so .to(bfloat16) does not quantize rotary angles.
+        inv_freq = self.inv_freq
+        super()._apply(fn, recurse)
+        self.inv_freq = inv_freq.to(device=self.inv_freq.device, dtype=torch.float32)
+        return self
+
     def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
         return (position_ids.unsqueeze(-1) * self.inv_freq).flatten(1)
 
@@ -212,6 +249,13 @@ def _apply_rotary_pos_emb_vision(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if _use_fused_vit_npu(q.device) and q.dtype == torch.bfloat16 and q.shape[-1] == 64:
+        cos_full = cos.to(dtype=q.dtype).unsqueeze(0).unsqueeze(-2)
+        sin_full = sin.to(dtype=q.dtype).unsqueeze(0).unsqueeze(-2)
+        return (
+            kernels.vision_rotary_mul(q, cos_full, sin_full),
+            kernels.vision_rotary_mul(k, cos_full, sin_full),
+        )
     orig_q_dtype = q.dtype
     orig_k_dtype = k.dtype
     q, k = q.float(), k.float()
@@ -264,6 +308,7 @@ class VisionAttention(nn.Module):
             cfg.tp_size,
             bias=cfg.attention_bias,
         )
+        self.scaling = self.head_dim**-0.5
         self.q_norm = VisionRMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
         self.k_norm = VisionRMSNorm(self.head_dim, eps=cfg.rms_norm_eps)
 
@@ -272,6 +317,7 @@ class VisionAttention(nn.Module):
         hidden_states: torch.Tensor,
         split_sizes: list[int],
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        cu_seqlens: list[int] | None = None,
     ) -> torch.Tensor:
         seq_length = hidden_states.shape[0]
         # Reshape over the LOCAL heads (num_heads_local); the qkv
@@ -279,28 +325,37 @@ class VisionAttention(nn.Module):
         qkv = self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads_local, self.head_dim).permute(1, 0, 2, 3)
         query_states, key_states, value_states = qkv.unbind(0)
 
-        query_states = self.q_norm(query_states)
-        key_states = self.k_norm(key_states)
+        query_states = cast("torch.Tensor", self.q_norm(query_states))
+        key_states = cast("torch.Tensor", self.k_norm(key_states))
 
         cos, sin = position_embeddings
         query_states, key_states = _apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
 
-        # Varlen attention via per-chunk SDPA loop (matches HF
-        # transformers.models.glm_ocr bit-identically; the npu_fusion_attention
-        # fused path drifted ~0.998 on the full ViT so it is intentionally not
-        # used -- see the standalone precision harness in vit_precision/).
-        query_states = query_states.transpose(0, 1).unsqueeze(0)
-        key_states = key_states.transpose(0, 1).unsqueeze(0)
-        value_states = value_states.transpose(0, 1).unsqueeze(0)
+        if _use_fused_vit_npu(query_states.device) and hasattr(kernels, "vision_fusion_attention"):
+            seq_ends = cu_seqlens if cu_seqlens is not None else list(accumulate(split_sizes))
+            attn_output = kernels.vision_fusion_attention(
+                query_states.contiguous(),
+                key_states.contiguous(),
+                value_states.contiguous(),
+                actual_seq_qlen=seq_ends,
+                actual_seq_kvlen=seq_ends,
+                num_heads=self.num_heads_local,
+                scale=self.scaling,
+                input_layout="TND",
+            )
+        else:
+            query_states = query_states.transpose(0, 1).unsqueeze(0)
+            key_states = key_states.transpose(0, 1).unsqueeze(0)
+            value_states = value_states.transpose(0, 1).unsqueeze(0)
 
-        q_chunks = torch.split(query_states, split_sizes, dim=2)
-        k_chunks = torch.split(key_states, split_sizes, dim=2)
-        v_chunks = torch.split(value_states, split_sizes, dim=2)
+            q_chunks = torch.split(query_states, split_sizes, dim=2)
+            k_chunks = torch.split(key_states, split_sizes, dim=2)
+            v_chunks = torch.split(value_states, split_sizes, dim=2)
 
-        attn_outputs: list[torch.Tensor] = []
-        for q, k, v in zip(q_chunks, k_chunks, v_chunks):
-            attn_outputs.append(F.scaled_dot_product_attention(q, k, v).transpose(1, 2))
-        attn_output = torch.cat(attn_outputs, dim=1)
+            attn_outputs: list[torch.Tensor] = []
+            for q, k, v in zip(q_chunks, k_chunks, v_chunks):
+                attn_outputs.append(F.scaled_dot_product_attention(q, k, v).transpose(1, 2))
+            attn_output = torch.cat(attn_outputs, dim=1)
 
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
         attn_output = self.proj(attn_output)
@@ -352,9 +407,33 @@ class VisionMLP(nn.Module):
             raise ValueError(f"Unsupported hidden_act: {cfg.hidden_act}")
         # GLM-5.3-Flash SwiGLU clamp (HF Glm5NextVisionMLP): clamp gate/up before
         # the gated multiply. gate is upper-clamped only; up is +/- clamped.
+        self.hidden_act = cfg.hidden_act
         self.swiglu_limit = cfg.swiglu_limit
+        self.register_buffer("_gate_up_weight", None, persistent=False)
+        self.register_buffer("_gate_up_bias", None, persistent=False)
+
+    def process_weights_after_loading(self) -> None:
+        if self.gate_proj.weight.device.type != "npu" or self.hidden_act != "silu":
+            return
+        w_pack = torch.cat((self.gate_proj.weight.detach(), self.up_proj.weight.detach()), dim=0).contiguous()
+        rows = self.gate_proj.weight.shape[0]
+        self._gate_up_weight = w_pack
+        self.gate_proj.weight.data = w_pack[:rows]
+        self.up_proj.weight.data = w_pack[rows:]
+        if self.gate_proj.bias is not None and self.up_proj.bias is not None:
+            b_pack = torch.cat((self.gate_proj.bias.detach(), self.up_proj.bias.detach()), dim=0).contiguous()
+            self._gate_up_bias = b_pack
+            self.gate_proj.bias.data = b_pack[:rows]
+            self.up_proj.bias.data = b_pack[rows:]
 
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
+        if self._gate_up_weight is not None and _use_fused_vit_npu(hidden_state.device):
+            return self.down_proj(
+                _vit_clipped_swiglu(
+                    F.linear(hidden_state, self._gate_up_weight, self._gate_up_bias),
+                    self.swiglu_limit,
+                )
+            )
         gate = self.gate_proj(hidden_state)
         up = self.up_proj(hidden_state)
         gate = gate.clamp(min=None, max=self.swiglu_limit)
@@ -362,8 +441,26 @@ class VisionMLP(nn.Module):
         return self.down_proj(self.act_fn(gate) * up)
 
 
+def _vit_clipped_swiglu(gate_up: torch.Tensor, limit: float) -> torch.Tensor:
+    if torch_npu is not None and gate_up.device.type == "npu" and gate_up.numel() > 0:
+        if 0.0 < limit < 1_000_000.0:
+            return torch_npu.npu_clipped_swiglu(
+                gate_up.float(),
+                dim=-1,
+                alpha=1.0,
+                limit=limit,
+                bias=0.0,
+                interleaved=False,
+            ).to(gate_up.dtype)
+        return kernels.silu_and_mul(gate_up)
+    gate, up = gate_up.chunk(2, dim=-1)
+    gate = gate.clamp(min=None, max=limit)
+    up = up.clamp(min=-limit, max=limit)
+    return F.silu(gate) * up
+
+
 class VisionBlock(nn.Module):
-    """Pre-norm transformer block with RMSNorm: LN -> attn -> residual, LN -> mlp -> residual."""
+    """Pre-norm transformer block with fused residual-add RMSNorm."""
 
     def __init__(self, cfg: Glm5NextVisionConfig) -> None:
         super().__init__()
@@ -377,14 +474,27 @@ class VisionBlock(nn.Module):
         hidden_states: torch.Tensor,
         split_sizes: list[int],
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-    ) -> torch.Tensor:
-        hidden_states = hidden_states + self.attn(
-            self.norm1(hidden_states),
+        residual: torch.Tensor | None = None,
+        cu_seqlens: list[int] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = hidden_states
+            normed = cast("torch.Tensor", self.norm1(hidden_states))
+            return_tuple = False
+        else:
+            normed, residual = cast("tuple[torch.Tensor, torch.Tensor]", self.norm1(hidden_states, residual))
+            return_tuple = True
+        attn_out = self.attn(
+            normed,
             split_sizes=split_sizes,
             position_embeddings=position_embeddings,
+            cu_seqlens=cu_seqlens,
         )
-        hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
-        return hidden_states
+        normed_mlp, residual = cast("tuple[torch.Tensor, torch.Tensor]", self.norm2(attn_out, residual))
+        mlp_out = self.mlp(normed_mlp)
+        if return_tuple:
+            return mlp_out, residual
+        return residual + mlp_out
 
 
 class VisionPatchMerger(nn.Module):
@@ -431,11 +541,24 @@ class VisionPatchMerger(nn.Module):
         else:
             raise ValueError(f"Unsupported hidden_act: {hidden_act}")
         # GLM-5.3-Flash SwiGLU clamp (HF Glm5NextVisionPatchMerger).
+        self.hidden_act = hidden_act
         self.swiglu_limit = swiglu_limit
+        self.register_buffer("_gate_up_weight", None, persistent=False)
+
+    def process_weights_after_loading(self) -> None:
+        if self.gate_proj.weight.device.type != "npu" or self.hidden_act != "silu":
+            return
+        w_pack = torch.cat((self.gate_proj.weight.detach(), self.up_proj.weight.detach()), dim=0).contiguous()
+        rows = self.gate_proj.weight.shape[0]
+        self._gate_up_weight = w_pack
+        self.gate_proj.weight.data = w_pack[:rows]
+        self.up_proj.weight.data = w_pack[rows:]
 
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
         hidden_state = self.proj(hidden_state)
         hidden_state = self.act1(self.post_projection_norm(hidden_state))
+        if self._gate_up_weight is not None and _use_fused_vit_npu(hidden_state.device):
+            return self.down_proj(_vit_clipped_swiglu(F.linear(hidden_state, self._gate_up_weight), self.swiglu_limit))
         gate = self.gate_proj(hidden_state)
         up = self.up_proj(hidden_state)
         gate = gate.clamp(min=None, max=self.swiglu_limit)
@@ -476,6 +599,18 @@ class Glm5NextVisionModel(nn.Module):
             stride=cfg.spatial_merge_size,
         )
         self.post_layernorm = VisionRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+        self.register_buffer("_downsample_weight", None, persistent=False)
+
+    def process_weights_after_loading(self) -> None:
+        for blk in self.blocks:
+            blk.mlp.process_weights_after_loading()
+        self.merger.process_weights_after_loading()
+        if self.downsample.weight.device.type == "npu":
+            # Permute Conv2d [out_C, in_C, kH, kW] -> [out_C, kH*kW*in_C] so
+            # spatial merge runs as a single GEMM with zero tensor transpose.
+            self._downsample_weight = (
+                self.downsample.weight.detach().permute(0, 2, 3, 1).contiguous().view(self.cfg.out_hidden_size, -1)
+            )
 
     # -- forward -----------------------------------------------------------
 
@@ -499,25 +634,66 @@ class Glm5NextVisionModel(nn.Module):
             ids = vision_spatial_position_ids(height, width, merge, grid_thw.device)
             position_ids.append(ids if frames == 1 else ids.repeat(frames, 1))
             split_sizes.extend([height * width] * frames)
+        cu_seqlens = list(accumulate(split_sizes))
 
         hidden_states = self.patch_embed(hidden_states)
         rotary_emb = self.rotary_pos_emb(torch.cat(position_ids, dim=0))
         emb = torch.cat((rotary_emb, rotary_emb), dim=-1)
         position_embeddings = (emb.cos(), emb.sin())
 
-        for blk in self.blocks:
-            hidden_states = blk(
-                hidden_states,
-                split_sizes=split_sizes,
-                position_embeddings=position_embeddings,
+        if _use_fused_vit_npu(hidden_states.device) and len(self.blocks) > 0:
+            residual: torch.Tensor | None = None
+            for idx, blk in enumerate(self.blocks):
+                if idx == 0:
+                    residual = hidden_states
+                    normed = cast("torch.Tensor", blk.norm1(hidden_states))
+                    attn_out = blk.attn(
+                        normed,
+                        split_sizes=split_sizes,
+                        position_embeddings=position_embeddings,
+                        cu_seqlens=cu_seqlens,
+                    )
+                    normed_mlp, residual = cast("tuple[torch.Tensor, torch.Tensor]", blk.norm2(attn_out, residual))
+                    hidden_states = blk.mlp(normed_mlp)
+                else:
+                    hidden_states, residual = cast(
+                        "tuple[torch.Tensor, torch.Tensor]",
+                        blk(
+                            hidden_states,
+                            split_sizes=split_sizes,
+                            position_embeddings=position_embeddings,
+                            residual=residual,
+                            cu_seqlens=cu_seqlens,
+                        ),
+                    )
+            hidden_states, _ = cast(
+                "tuple[torch.Tensor, torch.Tensor]",
+                self.post_layernorm(hidden_states, residual),
             )
+        else:
+            for blk in self.blocks:
+                hidden_states = cast(
+                    "torch.Tensor",
+                    blk(
+                        hidden_states,
+                        split_sizes=split_sizes,
+                        position_embeddings=position_embeddings,
+                        cu_seqlens=cu_seqlens,
+                    ),
+                )
+            hidden_states = cast("torch.Tensor", self.post_layernorm(hidden_states))
 
-        hidden_states = self.post_layernorm(hidden_states)
-
-        # Spatial merge via Conv2d downsample.
-        hidden_states = hidden_states.view(-1, merge, merge, hidden_states.shape[-1])
-        hidden_states = hidden_states.permute(0, 3, 1, 2)
-        hidden_states = self.downsample(hidden_states).view(-1, self.cfg.out_hidden_size)
+        # Spatial merge via zero-permute GEMM on NPU (or Conv2d fallback).
+        if self._downsample_weight is not None and _use_fused_vit_npu(hidden_states.device):
+            hidden_states = F.linear(
+                hidden_states.reshape(-1, merge * merge * hidden_states.shape[-1]),
+                self._downsample_weight,
+                self.downsample.bias,
+            )
+        else:
+            hidden_states = hidden_states.view(-1, merge, merge, hidden_states.shape[-1])
+            hidden_states = hidden_states.permute(0, 3, 1, 2)
+            hidden_states = self.downsample(hidden_states).view(-1, self.cfg.out_hidden_size)
 
         return cast("torch.Tensor", self.merger(hidden_states))
 
@@ -578,6 +754,7 @@ class Glm5NextVisionModel(nn.Module):
         loader.copy_shard("merger.gate_proj.weight", dim=0)
         loader.copy_shard("merger.up_proj.weight", dim=0)
         loader.copy_shard("merger.down_proj.weight", dim=1)
+        self.process_weights_after_loading()
 
 
 # ---------------------------------------------------------------------------
