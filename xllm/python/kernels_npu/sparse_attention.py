@@ -478,6 +478,15 @@ def write_mla_c8_kv_cache(
     if cache_head_dim != expected:
         msg = f"SFA C8 packed cache has {cache_head_dim} bytes/row, expected {expected}."
         raise RuntimeError(msg)
+    if packed_cache.device.type == "npu":
+        try:
+            from xllm.python.kernels_npu.triton.mla_c8_cache_write import triton_write_mla_c8_kv_cache
+        except ImportError:
+            triton_write_mla_c8_kv_cache = None
+        if triton_write_mla_c8_kv_cache is not None and triton_write_mla_c8_kv_cache(
+            slot_mapping, key_latent, key_rope, packed_cache
+        ):
+            return
     nope, scales = dynamic_block_quant(
         key_latent.contiguous().view(-1, 1, kv_lora),
         dst_type=torch.int8,
