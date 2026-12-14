@@ -127,6 +127,15 @@ class CacheRowTable:
         return torch.stack(self._source_rows)
 
 
+def _load_triton_shared_kv_layout():
+    try:
+        from xllm.python.kernels_npu.triton import shared_kv_layout as mod
+
+        return mod
+    except ImportError:
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class SharedKVCacheLayout:
     """Physical row geometry for a shared Full/Linear cache arena.
@@ -236,6 +245,16 @@ class SharedKVCacheLayout:
             if out is not None:
                 return out.copy_(block_table)
             return block_table
+        if block_table.device.type == "npu":
+            triton_mod = _load_triton_shared_kv_layout()
+            if triton_mod is not None:
+                fused = triton_mod.triton_full_block_table_strided(
+                    block_table,
+                    self.full_row_stride,
+                    out=out,
+                )
+                if fused is not None:
+                    return fused
         return torch.where(
             block_table >= 0,
             block_table * self.full_row_stride,
@@ -252,6 +271,17 @@ class SharedKVCacheLayout:
     ) -> torch.Tensor:
         """Translate logical token slots and retain their in-page offsets."""
         if rows is not None:
+            if slot_mapping.device.type == "npu":
+                triton_mod = _load_triton_shared_kv_layout()
+                if triton_mod is not None:
+                    fused = triton_mod.triton_full_slot_mapping(
+                        slot_mapping,
+                        self.page_size_tokens,
+                        rows=rows,
+                        out=out,
+                    )
+                    if fused is not None:
+                        return fused
             logical_rows = torch.div(slot_mapping, self.page_size_tokens, rounding_mode="floor")
             # Logical zero remains writable warmup scratch. Only read tables
             # redirect zero to the immutable finite padding pair.
@@ -266,6 +296,17 @@ class SharedKVCacheLayout:
             if out is not None:
                 return out.copy_(slot_mapping)
             return slot_mapping
+        if slot_mapping.device.type == "npu":
+            triton_mod = _load_triton_shared_kv_layout()
+            if triton_mod is not None:
+                fused = triton_mod.triton_full_slot_mapping(
+                    slot_mapping,
+                    self.page_size_tokens,
+                    full_row_stride=self.full_row_stride,
+                    out=out,
+                )
+                if fused is not None:
+                    return fused
         rows = torch.div(slot_mapping, self.page_size_tokens, rounding_mode="floor")
         offsets = torch.remainder(slot_mapping, self.page_size_tokens)
         translated = rows * self.full_row_stride * self.page_size_tokens + offsets
@@ -292,32 +333,60 @@ class SharedKVCacheLayout:
             if role == "conv" and checkpoint_offsets is not None:
                 raise ValueError("checkpoint offsets are valid only for SSM indices")
             role_rows = slots[0 if role == "conv" else 1]
+            if state_indices.device.type == "npu":
+                triton_mod = _load_triton_shared_kv_layout()
+                if triton_mod is not None:
+                    fused = triton_mod.triton_linear_state_indices_slab(
+                        state_indices,
+                        role_rows,
+                        checkpoint_offsets=checkpoint_offsets,
+                    )
+                    if fused is not None:
+                        return fused
             physical = role_rows.index_select(0, state_indices.clamp_min(0).to(torch.int64))
             if checkpoint_offsets is not None:
                 physical = physical + checkpoint_offsets
             return torch.where(state_indices >= 0, physical.to(state_indices.dtype), state_indices)
-        if slots is not None:
-            physical = slots.index_select(0, state_indices.clamp_min(0).to(torch.int64))
-            state_indices = torch.where(state_indices >= 0, physical.to(state_indices.dtype), state_indices)
-        elif self.num_linear_groups > 1:
+        if slots is None and self.num_linear_groups > 1:
             raise ValueError("shared Linear groups require the reading layer's state slot row")
         if role == "conv":
             if checkpoint_offsets is not None:
                 raise ValueError("checkpoint offsets are valid only for SSM indices")
             stride = self.conv_row_stride
-            if stride is None:
-                divisor = gcd(self.slot_bytes, self.conv_row_bytes)
-                numerator = self.slot_bytes // divisor
-                denominator = self.conv_row_bytes // divisor
-                offsets = state_indices.to(torch.int64).clamp_min(0) * numerator
-                rows = torch.div(offsets, denominator, rounding_mode="floor") + torch.remainder(
-                    offsets, denominator
-                ).ne(0)
-                return torch.where(state_indices >= 0, rows, state_indices).to(state_indices.dtype)
         elif role == "ssm":
             stride = self.ssm_row_stride
         else:
             raise ValueError(f"unsupported shared linear cache role: {role}")
+        if state_indices.device.type == "npu":
+            triton_mod = _load_triton_shared_kv_layout()
+            if triton_mod is not None:
+                if stride is None:
+                    divisor = gcd(self.slot_bytes, self.conv_row_bytes)
+                    numerator = self.slot_bytes // divisor
+                    denominator = self.conv_row_bytes // divisor
+                else:
+                    numerator = 1
+                    denominator = 1
+                fused = triton_mod.triton_linear_state_indices_mirrored(
+                    state_indices,
+                    slots=slots,
+                    stride=stride,
+                    numerator=numerator,
+                    denominator=denominator,
+                    checkpoint_offsets=checkpoint_offsets,
+                )
+                if fused is not None:
+                    return fused
+        if slots is not None:
+            physical = slots.index_select(0, state_indices.clamp_min(0).to(torch.int64))
+            state_indices = torch.where(state_indices >= 0, physical.to(state_indices.dtype), state_indices)
+        if stride is None:
+            divisor = gcd(self.slot_bytes, self.conv_row_bytes)
+            numerator = self.slot_bytes // divisor
+            denominator = self.conv_row_bytes // divisor
+            offsets = state_indices.to(torch.int64).clamp_min(0) * numerator
+            rows = torch.div(offsets, denominator, rounding_mode="floor") + torch.remainder(offsets, denominator).ne(0)
+            return torch.where(state_indices >= 0, rows, state_indices).to(state_indices.dtype)
         rows = torch.where(state_indices >= 0, state_indices * stride, state_indices)
         if checkpoint_offsets is not None:
             rows = torch.where(state_indices >= 0, rows + checkpoint_offsets, rows)
