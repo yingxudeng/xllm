@@ -130,6 +130,45 @@ def update_compressed_kpool(
     flat_tail_read_ids = tail_read_ids.reshape(-1)
     flat_tail_write_ids = tail_write_ids.reshape(-1)
     has_distinct_tail_io = tail_read_ids is not tail_write_ids
+    if flat_k.device.type == "npu":
+        try:
+            from xllm.python.kernels_npu.triton.kpool_update import (
+                supports_triton_update_compressed_kpool,
+                triton_update_compressed_kpool,
+            )
+        except Exception:
+            supports_triton_update_compressed_kpool = None
+            triton_update_compressed_kpool = None
+        if supports_triton_update_compressed_kpool is not None and supports_triton_update_compressed_kpool(
+            flat_k,
+            flat_gate,
+            flat_valid,
+            flat_positions,
+            compressed_cache,
+            tail_cache,
+            flat_tail_read_ids,
+            flat_tail_write_ids,
+            block_table,
+            query_lens,
+            ape,
+            rate,
+        ):
+            triton_update_compressed_kpool(
+                flat_k,
+                flat_gate,
+                flat_valid,
+                flat_positions,
+                compressed_cache,
+                tail_cache,
+                flat_tail_read_ids,
+                flat_tail_write_ids,
+                block_table,
+                query_lens,
+                ape,
+                rate,
+                has_distinct_tail_io=has_distinct_tail_io,
+            )
+            return
     read_tail_snapshots = (
         [
             tail_cache.index_select(
