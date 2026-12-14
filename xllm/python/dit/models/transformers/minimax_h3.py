@@ -334,6 +334,28 @@ def build_reference_layout(
 def _apply_rotary(states: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
     cos, sin = rotary
     rotary_dims = cos.size(-1)
+    head_dim = states.size(-1)
+    if (
+        states.device.type == "npu"
+        and states.ndim == 4
+        and states.numel() > 0
+        and states.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and cos.dtype == states.dtype
+        and sin.dtype == states.dtype
+        and cos.device == states.device
+        and sin.device == states.device
+        and rotary_dims > 0
+        and rotary_dims % 2 == 0
+        and rotary_dims <= head_dim
+        and hasattr(torch.ops, "npu")
+        and hasattr(torch.ops.npu, "npu_rotary_mul")
+    ):
+        cos_b = cos[None, :, None]
+        sin_b = sin[None, :, None]
+        if rotary_dims == head_dim:
+            return torch.ops.npu.npu_rotary_mul(states.contiguous(), cos_b, sin_b)
+        position = torch.ops.npu.npu_rotary_mul(states[..., :rotary_dims].contiguous(), cos_b, sin_b)
+        return torch.cat((position, states[..., rotary_dims:]), dim=-1)
     first, second = states[..., :rotary_dims].chunk(2, dim=-1)
     rotated = torch.cat((-second, first), dim=-1)
     position = states[..., :rotary_dims] * cos[None, :, None] + rotated * sin[None, :, None]
