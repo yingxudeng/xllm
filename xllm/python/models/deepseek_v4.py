@@ -48,6 +48,8 @@ from xllm_kernel.ops.moe import moe_init_routing_v2, moe_token_unpermute
 if TYPE_CHECKING:
     from xllm.python.attention.csa_attention import DsaAttentionBackend
 
+from xllm_kernel.ops.gemm import matmul_ein_sum
+
 from xllm.python import distributed, kernels
 from xllm.python.attention.backend import LayerCache
 from xllm.python.attention.csa_attention import (
@@ -643,6 +645,7 @@ class DeepseekV4Attention(Attention):
             dtype=dtype,
             device=device,
         )
+        self._o_a_bmm_weight_prepared = False
         # Native RowParallelLinear keeps the checkpoint [N, K] layout and calls
         # F.linear(input, weight). Do not transpose o_b to FRACTAL_NZ here:
         # that changes the NPU matmul accumulation order for BF16.
@@ -689,9 +692,19 @@ class DeepseekV4Attention(Attention):
             self.register_buffer("_cmp_wgate_bf16", None, persistent=False)
             self.register_buffer("_cmp_norm_bf16", None, persistent=False)
 
+    def _prepare_o_a_bmm_weight(self) -> None:
+        """Pack each output group as [input, rank] for fused matmul_ein_sum."""
+        if self._o_a_bmm_weight_prepared:
+            return
+        weight = self.o_a_proj.weight
+        weight.data = weight.view(self.n_local_groups, self.o_lora_rank, -1).transpose(1, 2).contiguous()
+        self._o_a_bmm_weight_prepared = True
+
     def process_weights_after_loading(self) -> None:
         for m in (self.q_a_proj, self.kv_proj, self.q_b_proj):
             m.process_weights_after_loading()
+        if self.o_a_proj.weight.device.type in ("npu", "privateuseone"):
+            self._prepare_o_a_bmm_weight()
         if self.indexer is not None:
             self.indexer.process_weights_after_loading()
         if self.compress_ratio > 1:
@@ -704,8 +717,13 @@ class DeepseekV4Attention(Attention):
         hidden: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        *,
+        hidden_quant: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        kv = self.kv_a_layernorm(self.kv_proj(hidden))
+        kv_projected = (
+            self.kv_proj.forward_quantized(*hidden_quant) if hidden_quant is not None else self.kv_proj(hidden)
+        )
+        kv = self.kv_a_layernorm(kv_projected)
         kv = kv.view(-1, 1, self.head_dim)
         kernels.npu_inplace_partial_rotary_mul(
             kv,
@@ -725,7 +743,12 @@ class DeepseekV4Attention(Attention):
         cp_ctx = dsa.v4_cp_context
         kv_hidden = cp_ctx.gather_restore(hidden) if cp_ctx is not None else hidden
 
-        q_a = self.q_a_proj(hidden)
+        hidden_quant: tuple[torch.Tensor, torch.Tensor] | None = None
+        if cp_ctx is None and hidden.device.type in ("npu", "privateuseone"):
+            hidden_quant = kernels.dynamic_quant(hidden)
+            q_a = self.q_a_proj.forward_quantized(*hidden_quant)
+        else:
+            q_a = self.q_a_proj(hidden)
         qr, qr_pertoken_scale = rms_norm_dynamic_quant(q_a, self.q_a_layernorm.weight, self.q_a_layernorm.eps)
         q = self.q_b_proj.forward_quantized(qr, qr_pertoken_scale).view(num_tokens, self.num_heads, self.head_dim)
         q = cast("torch.Tensor", kernels.rms_norm(q, self.q_rms_gamma, self.q_a_layernorm.eps))
@@ -738,7 +761,7 @@ class DeepseekV4Attention(Attention):
             kv_cos, kv_sin = cp_ctx.global_rope_by_ratio[ratio]
         else:
             kv_cos, kv_sin = cos, sin
-        kv_tensor = self.project_kv(kv_hidden, kv_cos, kv_sin)
+        kv_tensor = self.project_kv(kv_hidden, kv_cos, kv_sin, hidden_quant=hidden_quant)
 
         attn_out = backend.execute(
             q,
@@ -760,11 +783,20 @@ class DeepseekV4Attention(Attention):
             inverse=True,
         )
         out = attn_out.view(num_tokens, self.n_local_groups, -1)
-        # Match C++ DSAttentionImpl exactly. A flattened F.linear is
-        # mathematically equivalent but selects a different NPU accumulation
-        # path and produces layer-by-layer BF16 drift.
-        wo_a = self.o_a_proj.weight.view(self.n_local_groups, self.o_lora_rank, -1)
-        o_low = torch.einsum("tgd,grd->tgr", out, wo_a)
+        # Keep the per-group batched reduction order (avoiding flattened F.linear
+        # BF16 accumulation drift) while using fused transpose BMM on NPU.
+        if self._o_a_bmm_weight_prepared and num_tokens > 0:
+            # Small-group low-token decode avoids npu_transpose_batchmatmul's
+            # fixed launch floor via direct BMM over the pre-packed weight.
+            if self.n_local_groups < 4 and num_tokens < 64:
+                o_low = torch.bmm(out.transpose(0, 1), self.o_a_proj.weight).transpose(0, 1)
+            else:
+                o_low = matmul_ein_sum(out, self.o_a_proj.weight)
+        elif self._o_a_bmm_weight_prepared:
+            o_low = out.new_empty((0, self.n_local_groups, self.o_lora_rank))
+        else:
+            wo_a = self.o_a_proj.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+            o_low = torch.einsum("tgd,grd->tgr", out, wo_a)
         projected: torch.Tensor = self.o_b_proj(o_low.reshape(num_tokens, -1))
         return projected
 
