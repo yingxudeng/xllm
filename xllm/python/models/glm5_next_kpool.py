@@ -36,10 +36,36 @@ def _gather_rows(src: torch.Tensor, safe_indices: torch.Tensor) -> torch.Tensor:
     return torch.stack([F.embedding(safe_indices[b], src[b]) for b in range(src.shape[0])])
 
 
+_TRITON_KPOOL_POOLED = None
+_TRITON_KPOOL_POOLED_CHECKED = False
+
+
+def _get_triton_kpool_pooled():
+    global _TRITON_KPOOL_POOLED, _TRITON_KPOOL_POOLED_CHECKED
+    if not _TRITON_KPOOL_POOLED_CHECKED:
+        try:
+            from xllm.python.kernels_npu.triton.kpool_pooled_states import (
+                supports_triton_kpool_pooled_states,
+                triton_kpool_pooled_states,
+            )
+
+            _TRITON_KPOOL_POOLED = (supports_triton_kpool_pooled_states, triton_kpool_pooled_states)
+        except Exception:
+            _TRITON_KPOOL_POOLED = None
+        _TRITON_KPOOL_POOLED_CHECKED = True
+    return _TRITON_KPOOL_POOLED
+
+
 def pooled_states(
     packed_states: torch.Tensor, key_valid: torch.Tensor, ape: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Bit-exact identical to the full output of Glm5NextIndexer.get_pooled_states."""
+    if packed_states.device.type == "npu":
+        triton_ops = _get_triton_kpool_pooled()
+        if triton_ops is not None:
+            supports_fn, kernel_fn = triton_ops
+            if supports_fn(packed_states, key_valid, ape):
+                return kernel_fn(packed_states, key_valid, ape)
     rate, head_dim = ape.shape
     keys, gate_scores, _ = torch.split(packed_states, [head_dim, head_dim, 1], dim=-1)
     batch_size, total_len = keys.shape[:2]
