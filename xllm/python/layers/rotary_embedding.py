@@ -25,10 +25,28 @@ import torch
 import torch.nn as nn
 
 
+def _in_npu_graph_capture() -> bool:
+    npu_mod = getattr(torch, "npu", None)
+    if npu_mod is None or not hasattr(npu_mod, "is_current_stream_capturing"):
+        return False
+    return bool(npu_mod.is_current_stream_capturing())
+
+
 def expand_half_rope_cos_sin(
     cos_sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Expand a compact half-width cache row for partial-rotary kernels."""
+    if cos_sin.device.type == "npu" and _in_npu_graph_capture():
+        try:
+            from xllm.python.kernels_npu.triton.expand_rope_cos_sin import (
+                can_use_triton_expand_half_rope,
+                triton_expand_half_rope_cos_sin,
+            )
+        except ImportError:
+            pass
+        else:
+            if can_use_triton_expand_half_rope(cos_sin):
+                return triton_expand_half_rope_cos_sin(cos_sin)
     half = cos_sin.size(-1) // 2
     cos = cos_sin[..., :half].repeat_interleave(2, dim=-1).contiguous()
     sin = cos_sin[..., half:].repeat_interleave(2, dim=-1).contiguous()
