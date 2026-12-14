@@ -275,6 +275,10 @@ def _hc_split_sinkhorn(
     return pre, post, comb
 
 
+_V41_HC_UNIT_CACHE: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
+_V41_HC_FN_CACHE: dict[int, tuple[int, int, torch.dtype, torch.Tensor]] = {}
+
+
 class DeepseekV41HyperConnection(_DeepseekHyperConnection):
     def hc_mixes(
         self,
@@ -283,6 +287,34 @@ class DeepseekV41HyperConnection(_DeepseekHyperConnection):
         hc_scale: torch.Tensor,
         hc_base: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if (
+            x.device.type == "npu"
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and x.numel() > 0
+            and getattr(kernels, "rms_norm", None) is not None
+        ):
+            flattened = x.flatten(-2)
+            width = flattened.shape[-1]
+            unit_key = (width, x.dtype, x.device)
+            unit_weight = _V41_HC_UNIT_CACHE.get(unit_key)
+            if unit_weight is None:
+                unit_weight = torch.ones(width, dtype=x.dtype, device=x.device)
+                _V41_HC_UNIT_CACHE[unit_key] = unit_weight
+
+            fn_key = id(hc_fn)
+            fn_ptr = hc_fn.data_ptr()
+            fn_ver = hc_fn._version
+            cached_fn = _V41_HC_FN_CACHE.get(fn_key)
+            if cached_fn is None or cached_fn[0] != fn_ptr or cached_fn[1] != fn_ver or cached_fn[2] != x.dtype:
+                fn_cast = hc_fn.detach().to(dtype=x.dtype).contiguous()
+                _V41_HC_FN_CACHE[fn_key] = (fn_ptr, fn_ver, x.dtype, fn_cast)
+            else:
+                fn_cast = cached_fn[3]
+
+            normed = kernels.rms_norm(flattened, unit_weight, self.norm_eps)
+            mixes = F.linear(normed, fn_cast).float()
+            return _hc_split_sinkhorn(mixes, hc_scale, hc_base, self.hc_mult, self.sinkhorn_iters, self.hc_eps)
+
         flattened = x.flatten(-2).float()
         rsqrt = torch.rsqrt(flattened.square().mean(-1, keepdim=True) + self.norm_eps)
         mixes = F.linear(flattened, hc_fn) * rsqrt
