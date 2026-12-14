@@ -323,6 +323,48 @@ class Qwen3VLVisionMLP(nn.Module):
         return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
 
 
+_VISION_ADD_LN_EAGER_MIN_ROWS = 1024
+
+
+def _in_npu_graph_capture() -> bool:
+    npu_mod = getattr(torch, "npu", None)
+    if npu_mod is None or not hasattr(npu_mod, "is_current_stream_capturing"):
+        return False
+    return bool(npu_mod.is_current_stream_capturing())
+
+
+def _fused_vision_add_layer_norm(
+    residual: torch.Tensor,
+    branch: torch.Tensor,
+    norm: nn.LayerNorm,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        residual.device.type == "npu"
+        and branch.device == residual.device
+        and residual.dtype == branch.dtype
+        and norm.weight is not None
+        and norm.bias is not None
+        and norm.weight.dtype == residual.dtype
+        and len(norm.normalized_shape) == 1
+        and residual.shape[-1] == norm.normalized_shape[0]
+        and hasattr(torch.ops, "npu")
+        and hasattr(torch.ops.npu, "npu_add_layer_norm")
+    ):
+        rows = residual.numel() // residual.shape[-1] if residual.shape[-1] > 0 else 0
+        if rows > 0 and (_in_npu_graph_capture() or rows >= _VISION_ADD_LN_EAGER_MIN_ROWS):
+            normed, _, _, summed = torch.ops.npu.npu_add_layer_norm(
+                residual,
+                branch,
+                norm.weight,
+                norm.bias,
+                norm.eps,
+                True,
+            )
+            return summed, normed
+    summed = residual + branch
+    return summed, norm(summed)
+
+
 class Qwen3VLVisionBlock(nn.Module):
     """Pre-norm ViT transformer block with LayerNorm."""
 
@@ -351,9 +393,9 @@ class Qwen3VLVisionBlock(nn.Module):
         rotary_cos_full: torch.Tensor,
         rotary_sin_full: torch.Tensor,
     ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), actual_seq, rotary_cos_full, rotary_sin_full)
-        x = x + self.mlp(self.norm2(x))
-        return x
+        attn_out = self.attn(self.norm1(x), actual_seq, rotary_cos_full, rotary_sin_full)
+        x, normed = _fused_vision_add_layer_norm(x, attn_out, self.norm2)
+        return x + self.mlp(normed)
 
 
 # ---------------------------------------------------------------------------
