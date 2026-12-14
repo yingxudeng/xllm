@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import torch
 
 from xllm.python import distributed
-from xllm.python.model_executor.forward_context import get_forward_context
+from xllm.python.model_executor.forward_context import get_forward_context, in_acl_graph
 
 _SHARED_EXPERT_STREAMS: dict[tuple[str, int | None], torch.npu.Stream] = {}
 
@@ -239,6 +239,56 @@ class TokenParallelLayout:
         if self.tp_size == 1:
             return padded
         return distributed.reduce_scatter(padded, self.tp_size, group_name)
+
+    def can_matmul_reduce_scatter(
+        self,
+        inputs: torch.Tensor,
+        weight: torch.Tensor,
+        *,
+        comm_mode: str = "aiv",
+    ) -> bool:
+        """Return whether fused NPU matmul-reduce-scatter is supported and profitable.
+
+        Ascend 910 A3 4-die HCCL profiling shows ``comm_mode="aiv"`` beats
+        separate linear + reduce_scatter across all eager shapes (1.11x-1.61x),
+        while inside ACLGraph small buckets incur a fixed launch floor until
+        ``padded_rows >= 256`` (K <= 2048) or ``>= 512`` (K > 2048).
+        """
+        if self.tp_size not in (2, 4, 8) or comm_mode != "aiv":
+            return False
+        if inputs.device.type != "npu" or weight.device != inputs.device:
+            return False
+        if inputs.ndim != 2 or weight.ndim != 2 or inputs.shape[0] != self.num_tokens:
+            return False
+        if inputs.dtype not in (torch.float16, torch.bfloat16) or weight.dtype != inputs.dtype:
+            return False
+        k_dim = inputs.shape[1]
+        if k_dim != weight.shape[0] or not 256 <= k_dim < 65535 or weight.shape[1] == 0:
+            return False
+        padded_rows = self.tp_size * self.shard_tokens
+        if in_acl_graph() and padded_rows < (256 if k_dim <= 2048 else 512):
+            return False
+        try:
+            from xllm_kernel.ops.collectives import has_matmul_reduce_scatter
+        except Exception:
+            return False
+        return bool(has_matmul_reduce_scatter())
+
+    def matmul_reduce_scatter(
+        self,
+        inputs: torch.Tensor,
+        weight: torch.Tensor,
+        *,
+        comm_mode: str = "aiv",
+        group_name: str = "tp",
+    ) -> torch.Tensor:
+        """Fused row-parallel matmul and SUM reduce-scatter into local SP rows."""
+        if inputs.ndim != 2 or inputs.shape[0] != self.num_tokens:
+            raise ValueError("MMRS input must be a 2-D tensor matching the full token layout")
+        padded = self._pad(inputs, self.tp_size * self.shard_tokens)
+        if self.tp_size == 1:
+            return torch.matmul(padded, weight)
+        return distributed.matmul_reduce_scatter(padded, weight, self.tp_size, comm_mode, group_name)
 
     def gather(self, tensor: torch.Tensor) -> torch.Tensor:
         if tensor.dim() == 0 or tensor.shape[0] != self.shard_tokens:

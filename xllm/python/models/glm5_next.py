@@ -599,6 +599,25 @@ class Glm5NextKdaAttention(Attention):
         # qkv_dim_local) yields a partial hidden summed over its head-subset;
         # all-reduce across ranks to assemble the full hidden (mirrors DSA
         # o_proj). At tp==1 this is a no-op.
+        if output_layout is not None:
+            o_weight = getattr(self.o_proj, "weight", None)
+            if (
+                getattr(self.o_proj, "use_w8a8", False) is False
+                and getattr(self.o_proj, "bias", None) is None
+                and isinstance(o_weight, torch.Tensor)
+            ):
+                # Since o_proj is bias-free, zeroing CP padding rows before the
+                # projection is algebraically identical to zeroing after and lets
+                # linear + reduce_scatter fuse into a single MMRS launch.
+                mmrs_in = (
+                    cp_zero_fill_local_rows(output, cp_context, leading_seq_dim=True)
+                    if cp_context is not None
+                    else output
+                )
+                flat_in = mmrs_in.reshape(-1, mmrs_in.shape[-1])
+                weight_t = o_weight.t()
+                if output_layout.can_matmul_reduce_scatter(flat_in, weight_t):
+                    return output_layout.matmul_reduce_scatter(flat_in, weight_t).unsqueeze(0)
         o = self.o_proj(output)
         if output_layout is not None:
             if cp_context is not None:
