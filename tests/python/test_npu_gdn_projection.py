@@ -89,7 +89,13 @@ def test_grouped_gdn_projection_matches_separate_on_npu(
                 outputs = layer._project_prefill_inputs(hidden)
         for scale in (0.0, 0.2, 1.0):
             hidden.normal_(std=scale)
-            expected = layer._project_verify_inputs(hidden)
+            qkv_w, z_w, b_w, a_w = layer._input_projection_weight_views()
+            expected = (
+                torch.nn.functional.linear(hidden, qkv_w),
+                torch.nn.functional.linear(hidden, a_w),
+                torch.nn.functional.linear(hidden, b_w),
+                torch.nn.functional.linear(hidden, z_w).view(-1, layer.num_v_heads, layer.value_head_dim),
+            )
             if use_graph:
                 graph.replay()
             else:

@@ -180,16 +180,7 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         self,
         hidden: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        qkv_weight, z_weight, b_weight, a_weight = self._input_projection_weight_views()
-        mixed_qkv = torch.nn.functional.linear(hidden, qkv_weight)
-        z = torch.nn.functional.linear(hidden, z_weight).view(
-            -1,
-            self.num_v_heads,
-            self.value_head_dim,
-        )
-        b = torch.nn.functional.linear(hidden, b_weight)
-        a = torch.nn.functional.linear(hidden, a_weight)
-        return mixed_qkv, a, b, z
+        return self._project_prefill_inputs(hidden)
 
     def _prefill(self, hidden: torch.Tensor, metadata: GdnPrefillMetadata) -> torch.Tensor:
         state_cache = metadata.state_caches[self.layer_id]
@@ -228,11 +219,7 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         packed_write_state_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch_size = hidden.shape[0]
-        mixed_qkvz = self.in_proj_qkvz(hidden)
-        mixed_ba = self.in_proj_ba(hidden)
-        mixed_qkv, z = mixed_qkvz.split((self.conv_dim, self.value_dim), dim=-1)
-        b, a = mixed_ba.split((self.num_v_heads, self.num_v_heads), dim=-1)
-        z = z.view(batch_size, self.num_v_heads, self.value_head_dim)
+        mixed_qkv, a, b, z = self._project_prefill_inputs(hidden)
         if packed_read_state_indices is not None:
             read_state_indices = packed_read_state_indices
             write_state_indices = packed_write_state_indices

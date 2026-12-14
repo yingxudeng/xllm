@@ -608,31 +608,38 @@ def test_npu_gdn_grouped_prefill_tracks_weight_updates(
         with torch.no_grad():
             layer.in_proj_qkvz.weight.fill_(0.75)
             layer.in_proj_ba.weight.fill_(1.0)
-    expected = layer._project_verify_inputs(hidden)
+    qkv_w, z_w, b_w, a_w = layer._input_projection_weight_views()
+    expected = (
+        torch.nn.functional.linear(hidden, qkv_w),
+        torch.nn.functional.linear(hidden, a_w),
+        torch.nn.functional.linear(hidden, b_w),
+        torch.nn.functional.linear(hidden, z_w).view(-1, layer.num_v_heads, layer.value_head_dim),
+    )
     actual = layer._project_prefill_inputs(hidden)
     for value, reference in zip(actual, expected):
         torch.testing.assert_close(value, reference)
 
 
-def test_npu_gdn_verify_preserves_separate_projections(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_npu_gdn_verify_uses_grouped_projections(grouped_linear_reference: MagicMock) -> None:
     layer = NpuQwen3_5GatedDeltaNet(_linear_config(), 0, torch.float32, torch.device("cpu"))
     with torch.no_grad():
         layer.in_proj_qkvz.weight.fill_(0.25)
         layer.in_proj_ba.weight.fill_(0.5)
     hidden = torch.ones(3, 8)
-    linear = MagicMock(wraps=torch.nn.functional.linear)
-    monkeypatch.setattr(torch.nn.functional, "linear", linear)
 
     mixed_qkv, a, b, z = layer._project_verify_inputs(hidden)
 
-    assert linear.call_count == 4
+    grouped_linear_reference.assert_called_once()
     torch.testing.assert_close(mixed_qkv, torch.full((3, 24), 2.0))
     torch.testing.assert_close(z, torch.full((3, 2, 4), 2.0))
     torch.testing.assert_close(a, torch.full((3, 2), 4.0))
     torch.testing.assert_close(b, torch.full((3, 2), 4.0))
 
 
-def test_npu_decode_uses_mega_fusion_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_npu_decode_uses_mega_fusion_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    grouped_linear_reference: MagicMock,
+) -> None:
     batch_size = 33
     calls = MagicMock()
     mega = MagicMock(side_effect=lambda _qkv, z, *_args: torch.zeros_like(z))
@@ -658,10 +665,6 @@ def test_npu_decode_uses_mega_fusion_boundary(monkeypatch: pytest.MonkeyPatch) -
     with torch.no_grad():
         layer.in_proj_qkvz.weight.zero_()
         layer.in_proj_ba.weight.zero_()
-    qkvz_forward = MagicMock(wraps=layer.in_proj_qkvz.forward)
-    ba_forward = MagicMock(wraps=layer.in_proj_ba.forward)
-    monkeypatch.setattr(layer.in_proj_qkvz, "forward", qkvz_forward)
-    monkeypatch.setattr(layer.in_proj_ba, "forward", ba_forward)
     layer.out_proj = torch.nn.Identity()
     state_indices = torch.arange(1, batch_size + 1, dtype=torch.int32)
     metadata = SimpleNamespace(
@@ -718,8 +721,7 @@ def test_npu_decode_uses_mega_fusion_boundary(monkeypatch: pytest.MonkeyPatch) -
     torch.testing.assert_close(mega.call_args_list[0].args[10], state_indices[:32])
     torch.testing.assert_close(mega.call_args_list[1].args[9], state_indices[32:])
     torch.testing.assert_close(mega.call_args_list[1].args[10], state_indices[32:])
-    qkvz_forward.assert_called_once()
-    ba_forward.assert_called_once()
+    grouped_linear_reference.assert_called_once()
     kernels.causal_conv1d_decode.assert_not_called()
     rms.assert_not_called()
 
@@ -968,7 +970,10 @@ def test_npu_mtp_gdn_rejects_unsupported_checkpoint_width() -> None:
         builder.build(_input_batch(2, (2,)), metadata)
 
 
-def test_npu_mtp_gdn_projects_dense_groups_and_chunks_sequences(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_npu_mtp_gdn_projects_dense_groups_and_chunks_sequences(
+    monkeypatch: pytest.MonkeyPatch,
+    grouped_linear_reference: MagicMock,
+) -> None:
     cfg = _linear_config(
         linear_num_key_heads=1,
         linear_num_value_heads=1,
@@ -992,6 +997,7 @@ def test_npu_mtp_gdn_projects_dense_groups_and_chunks_sequences(monkeypatch: pyt
     output = layer._verify(torch.zeros(batch_size * width, 8, dtype=torch.bfloat16), metadata)
     assert output.shape == (batch_size * width, 128)
     assert [call.args[0].shape for call in operation.call_args_list] == [(32, width, 384), (1, width, 384)]
+    grouped_linear_reference.assert_called_once()
     for call, start, end in zip(operation.call_args_list, (0, 32), (32, 33)):
         torch.testing.assert_close(call.args[9], indices[start:end])
         torch.testing.assert_close(call.args[10], indices[start:end])
