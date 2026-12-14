@@ -70,6 +70,12 @@ def initialize_runtime() -> None:
     elif current_platform.is_npu():
         xllm_kernel = _load_kernel_package()
 
+        from xllm_kernel.ops.attention.dsv41 import (
+            ASCENDC_OPERATIONS as DSV41_ASCENDC_OPERATIONS,
+        )
+        from xllm_kernel.ops.attention.dsv41 import (
+            has_v41_ascendc_indexer,
+        )
         from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
         from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
         from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
@@ -108,6 +114,7 @@ def initialize_runtime() -> None:
                 "lightning_indexer_out",
                 "quant_lightning_indexer",
                 "quant_lightning_indexer_metadata",
+                *(tuple(op.contract.operation for op in DSV41_ASCENDC_OPERATIONS) if has_v41_ascendc_indexer() else ()),
                 "scatter_nd_update",
                 "pool_key_indexer",
                 "quant_matmul",

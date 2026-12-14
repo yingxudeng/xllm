@@ -147,3 +147,18 @@ def pack_prefill_swa(
     kv: torch.Tensor, ring: torch.Tensor, table: torch.Tensor, descriptors: torch.Tensor
 ) -> torch.Tensor:
     return _PACK_PREFILL_SWA.get_prepared().function(kv, ring, table, descriptors)
+
+
+def has_v41_ascendc_indexer() -> bool:
+    """Return True when the Ascend A3 V3 candidate indexer is compiled and available."""
+    from xllm_kernel.platform import current_platform
+
+    if not current_platform.is_npu():
+        return False
+    import torch
+
+    if not torch.npu.get_device_name().startswith("Ascend910_93"):
+        return False
+    from xllm_kernel import _npu_binding  # noqa: F401
+
+    return hasattr(torch.ops.xllm_kernel, "quant_lightning_indexer_v3")

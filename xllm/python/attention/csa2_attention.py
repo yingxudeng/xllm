@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -75,10 +75,49 @@ class CSA2SharedRuntime:
     key_cache: torch.Tensor | None = None
     key_block_table: torch.Tensor | None = None
     index_cache: torch.Tensor | None = None
+    index_scale: torch.Tensor | None = None
     index_block_table: torch.Tensor | None = None
     compress_ratio: int = 0
     topk_idxs: torch.Tensor | None = None
     candidates: list[torch.Tensor | None] | None = None
+    candidate_blocks: torch.Tensor | None = None
+    candidate_block_lengths: torch.Tensor | None = None
+    candidate_blocks_layer: int = -1
+    qli_metadata: dict[tuple[int, int, int, int], torch.Tensor] = field(default_factory=dict)
+
+
+_QLI_V3_MAX_TOPK = 2048
+_QLI_V3_SUPPORTED_HEADS = (32, 64)
+_QLI_V3_HEAD_DIM = 128
+_QLI_V3_DEFAULT_CANDIDATE_COUNT = 64
+_QLI_V3_DEFAULT_CANDIDATE_BLOCK_SIZE = 8
+_QLI_V3_CAND_MODE_SOURCE = 1
+_QLI_V3_CAND_MODE_CONSUMER = 2
+_QLI_V3_SORT_SENTINEL = 1 << 23
+
+
+def _quantize_indexer_rows_int8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row symmetric INT8 quantization with FP16 scales (ACLGraph safe)."""
+    if x.device.type == "npu":
+        import torch_npu
+
+        quantized, scale = torch_npu.npu_dynamic_quant(x)
+        return quantized, scale.clamp_min(2.0**-24).to(torch.float16)
+    xf = x.float()
+    scale = (xf.abs().amax(dim=-1) / 127.0).clamp_min(2.0**-24).to(torch.float16)
+    quantized = (xf / scale.float().unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
+    return quantized, scale
+
+
+def _rebase_qli_picks(picks: torch.Tensor, visible: torch.Tensor, offset: int) -> torch.Tensor:
+    """Filter out-of-range picks, sort ascending, and apply the window offset."""
+    valid = (picks >= 0) & (picks < visible)
+    # Sort in FP32 (exact up to 2**24) because Ascend float32 sort is faster
+    # than int32 sort and bit-exact for valid index ranges.
+    sort_keys = torch.where(valid, picks.to(torch.float32), float(_QLI_V3_SORT_SENTINEL))
+    sorted_keys = sort_keys.sort(dim=-1).values
+    in_range = sorted_keys < float(_QLI_V3_SORT_SENTINEL)
+    return torch.where(in_range, sorted_keys.to(torch.int32) + offset, -1)
 
 
 def apply_interleaved_rope(
@@ -486,7 +525,16 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                         all_slot_seqs,
                         all_slot_mask,
                     )
-                    scatter_by_slot(layer_cache.index, index_slots, index_k)
+                    if layer_cache.index.dtype == torch.int8 and layer_cache.indexer_scale is not None:
+                        index_k_int8, index_k_scale = _quantize_indexer_rows_int8(index_k)
+                        scatter_by_slot(layer_cache.index, index_slots, index_k_int8)
+                        scatter_by_slot(
+                            layer_cache.indexer_scale,
+                            index_slots,
+                            index_k_scale.unsqueeze(-1),
+                        )
+                    else:
+                        scatter_by_slot(layer_cache.index, index_slots, index_k)
             rotated = apply_interleaved_rope(latent, all_starts, ctx.cos_sin_cache)
             rotated = fp4_act_qdq_e4m3_scale(rotated)
             if layer_cache.key is not None:
@@ -501,6 +549,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         shared.key_cache = layer_cache.key
         shared.key_block_table = key_block_table
         shared.index_cache = layer_cache.index
+        shared.index_scale = layer_cache.indexer_scale
         shared.index_block_table = index_block_table
         shared.compress_ratio = ratio
 
@@ -530,6 +579,19 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         q_idx = apply_interleaved_rope(q_idx, ctx.positions, ctx.cos_sin_cache)
         q_idx = fp4_act_qdq_e8m0(q_idx)
         weights = layer.indexer_weights(ctx.x)
+
+        if self._can_use_ascendc_v3_indexer(index_cache, shared, q_idx, ratio, capacity):
+            return self._run_indexer_ascendc_v3(
+                layer_id=layer_id,
+                q_idx=q_idx,
+                weights=weights,
+                positions=ctx.positions,
+                q_lens=q_lens,
+                ctx_lens=ctx_lens,
+                ratio=ratio,
+                capacity=capacity,
+                shared=shared,
+            )
 
         candidates_per_seq: list[torch.Tensor | None] | None = None
         if layer_id == self.candidate_source_layer_id:
@@ -610,6 +672,219 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         shared.topk_idxs = topk
         if candidates_per_seq is not None:
             shared.candidates = candidates_per_seq
+        return topk
+
+    def _can_use_ascendc_v3_indexer(
+        self,
+        index_cache: torch.Tensor,
+        shared: CSA2SharedRuntime,
+        q_idx: torch.Tensor,
+        ratio: int,
+        capacity: int,
+    ) -> bool:
+        if os.environ.get("XLLM_V41_ASCENDC_INDEXER", "1") == "0":
+            return False
+        if (
+            q_idx.device.type != "npu"
+            or index_cache.dtype != torch.int8
+            or shared.index_scale is None
+            or index_cache.ndim != 4
+            or index_cache.size(2) != 1
+            or index_cache.size(-1) != _QLI_V3_HEAD_DIM
+        ):
+            return False
+        if (
+            ratio not in (1, 2)
+            or capacity <= 0
+            or self.index_topk <= 0
+            or self.index_topk > _QLI_V3_MAX_TOPK
+            or q_idx.size(-1) != _QLI_V3_HEAD_DIM
+            or q_idx.size(1) not in _QLI_V3_SUPPORTED_HEADS
+        ):
+            return False
+        from xllm_kernel.ops.attention.dsv41 import has_v41_ascendc_indexer
+
+        return has_v41_ascendc_indexer()
+
+    def _run_indexer_ascendc_v3(
+        self,
+        *,
+        layer_id: int,
+        q_idx: torch.Tensor,
+        weights: torch.Tensor,
+        positions: torch.Tensor,
+        q_lens: list[int],
+        ctx_lens: torch.Tensor,
+        ratio: int,
+        capacity: int,
+        shared: CSA2SharedRuntime,
+    ) -> torch.Tensor:
+        from xllm_kernel.ops.attention.dsv41.indexer import (
+            quant_lightning_indexer_v2_metadata_va,
+            quant_lightning_indexer_v3,
+            quant_sparse_lightning_indexer_metadata,
+        )
+
+        device = q_idx.device
+        seq_count = len(q_lens)
+        s_max = max(q_lens) if q_lens else 0
+        k_width = min(self.index_topk, capacity)
+        if seq_count == 0 or s_max == 0:
+            topk = torch.full((seq_count, s_max, k_width), -1, dtype=torch.int32, device=device)
+            shared.topk_idxs = topk
+            return topk
+
+        index_cache = shared.index_cache
+        index_scale = shared.index_scale
+        block_table = shared.index_block_table
+        assert index_cache is not None and index_scale is not None and block_table is not None
+
+        q_int8, q_scale = _quantize_indexer_rows_int8(q_idx)
+        weights_f16 = weights.to(torch.float16)
+
+        is_unit_decode = all(int(q_len) == 1 for q_len in q_lens)
+        if is_unit_decode:
+            query_offsets = torch.arange(seq_count + 1, dtype=torch.int32, device=device)
+        else:
+            offsets_list = [0]
+            for q_len in q_lens:
+                offsets_list.append(offsets_list[-1] + int(q_len))
+            query_offsets = torch.tensor(offsets_list, dtype=torch.int32, device=device)
+
+        ctx_i32 = (
+            ctx_lens
+            if ctx_lens.dtype == torch.int32 and ctx_lens.device == device
+            else ctx_lens.to(device=device, dtype=torch.int32)
+        )
+        bt_i32 = block_table if block_table.dtype == torch.int32 else bt_i32
+        committed = torch.div(ctx_i32, ratio, rounding_mode="floor")
+        residual = (ctx_i32 % ratio) if ratio > 1 else None
+        key_scale = index_scale if index_scale.ndim == 3 else index_scale.squeeze(-1)
+
+        is_source = self.candidate_source_layer_id >= 0 and layer_id == self.candidate_source_layer_id
+        is_consumer = 0 <= self.candidate_source_layer_id < layer_id
+        if is_source:
+            candidate_mode = _QLI_V3_CAND_MODE_SOURCE
+            candidate_count = self.candidate_topk_blocks
+            candidate_block_size = self.candidate_block_size
+        elif is_consumer:
+            candidate_mode = _QLI_V3_CAND_MODE_CONSUMER
+            candidate_count = self.candidate_topk_blocks
+            candidate_block_size = self.candidate_block_size
+        else:
+            # V3Va instantiates candidate_mode in (1, 2); run source mode with
+            # minimal candidate dimensions and discard the unused block outputs.
+            candidate_mode = _QLI_V3_CAND_MODE_SOURCE
+            candidate_count = _QLI_V3_DEFAULT_CANDIDATE_COUNT
+            candidate_block_size = _QLI_V3_DEFAULT_CANDIDATE_BLOCK_SIZE
+
+        if is_consumer:
+            cands = shared.candidate_blocks
+            cand_counts = shared.candidate_block_lengths
+            if cands is None or cand_counts is None or shared.candidate_blocks_layer != self.candidate_source_layer_id:
+                raise RuntimeError(
+                    f"DeepSeek-V4.1 reindex layer {layer_id} requires the candidate pool "
+                    f"from layer {self.candidate_source_layer_id}"
+                )
+            meta = quant_sparse_lightning_indexer_metadata(
+                query_offsets,
+                committed,
+                residual,
+                cand_counts,
+                q_idx.size(1),
+                _QLI_V3_HEAD_DIM,
+                self.index_topk,
+                s_max,
+                capacity,
+                ratio,
+            )
+            sparse_indices, _, _ = quant_lightning_indexer_v3(
+                q_int8,
+                index_cache,
+                weights_f16,
+                q_scale,
+                key_scale,
+                query_offsets,
+                committed,
+                residual,
+                bt_i32,
+                meta,
+                cands,
+                cand_counts,
+                self.index_topk,
+                s_max,
+                ratio,
+                candidate_mode,
+                candidate_count,
+                candidate_block_size,
+            )
+        else:
+            meta_key = (ratio, seq_count, s_max, capacity)
+            meta = shared.qli_metadata.get(meta_key)
+            if meta is None:
+                meta = quant_lightning_indexer_v2_metadata_va(
+                    query_offsets,
+                    committed,
+                    residual,
+                    q_idx.size(1),
+                    _QLI_V3_HEAD_DIM,
+                    self.index_topk,
+                    s_max,
+                    capacity,
+                    ratio,
+                )
+                shared.qli_metadata[meta_key] = meta
+            sparse_indices, cand_blocks, cand_lengths = quant_lightning_indexer_v3(
+                q_int8,
+                index_cache,
+                weights_f16,
+                q_scale,
+                key_scale,
+                query_offsets,
+                committed,
+                residual,
+                bt_i32,
+                meta,
+                None,
+                None,
+                self.index_topk,
+                s_max,
+                ratio,
+                candidate_mode,
+                candidate_count,
+                candidate_block_size,
+            )
+            if is_source:
+                shared.candidate_blocks = cand_blocks
+                shared.candidate_block_lengths = cand_lengths
+                shared.candidate_blocks_layer = layer_id
+
+        picks = sparse_indices[:, 0, :]
+        if is_unit_decode:
+            visible = torch.minimum(
+                torch.div(positions.to(torch.int64) + 1, ratio, rounding_mode="floor"),
+                committed.to(torch.int64),
+            ).unsqueeze(-1)
+            rebased = _rebase_qli_picks(picks, visible, self.sliding_window + 1)
+            topk = rebased[:, :k_width].unsqueeze(1)
+        else:
+            topk = torch.full((seq_count, s_max, k_width), -1, dtype=torch.int32, device=device)
+            token_offset = 0
+            for seq, q_len in enumerate(q_lens):
+                q_len_i = int(q_len)
+                if q_len_i <= 0:
+                    continue
+                seg = picks[token_offset : token_offset + q_len_i]
+                pos_seq = positions[token_offset : token_offset + q_len_i].to(torch.int64)
+                visible = torch.minimum(
+                    torch.div(pos_seq + 1, ratio, rounding_mode="floor"),
+                    committed[seq].to(torch.int64),
+                ).unsqueeze(-1)
+                rebased = _rebase_qli_picks(seg, visible, self.sliding_window + q_len_i)
+                topk[seq, :q_len_i, :k_width] = rebased[:, :k_width]
+                token_offset += q_len_i
+
+        shared.topk_idxs = topk
         return topk
 
     def _csa2_attention(
