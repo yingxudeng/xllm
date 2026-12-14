@@ -885,7 +885,18 @@ class DeepseekV4Indexer(nn.Module):
                 q_idx, cos.to(q_idx.dtype), sin.to(q_idx.dtype), rope_start_dim, self.rope_dim
             )
         q_idx = self._rotate_hadamard(q_idx)
-        weights = self.weights_proj(hidden) * self.softmax_scale
+        if hidden.device.type == "npu" and self.weights_proj.bias is None:
+            w = self.weights_proj.weight
+            key = (w.data_ptr(), w._version, w.dtype, self.softmax_scale)
+            cached = getattr(self, "_scaled_weights_proj_cache", None)
+            if cached is None or cached[0] != key:
+                scaled_w = (w.detach().float() * self.softmax_scale).to(dtype=w.dtype).contiguous()
+                self._scaled_weights_proj_cache = (key, scaled_w)
+            else:
+                scaled_w = cached[1]
+            weights = torch.nn.functional.linear(hidden, scaled_w)
+        else:
+            weights = self.weights_proj(hidden) * self.softmax_scale
         kv = _compress_kv(
             kv_hidden,
             kv_state=layer_cache.compress_index_kv_state,

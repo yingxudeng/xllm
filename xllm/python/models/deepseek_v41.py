@@ -483,9 +483,28 @@ class DeepseekV41Attention(Attention):
             _distributed.tp_all_reduce(o)
         return o
 
+    def _get_fused_cmp_weight(self) -> torch.Tensor:
+        w1 = self.cmp_wkv.weight
+        w2 = self.cmp_wgate.weight
+        key = (w1.data_ptr(), w1._version, w2.data_ptr(), w2._version)
+        cached = getattr(self, "_cmp_wkv_wgate_cache", None)
+        if cached is None or cached[0] != key:
+            fused = torch.cat((w1.detach(), w2.detach()), dim=0).contiguous()
+            self._cmp_wkv_wgate_cache = (key, fused)
+            return fused
+        return cached[1]
+
     def compress_kv_score(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.mode.compress_ratio > 1:
             xf = x.float()
+            if (
+                xf.device.type == "npu"
+                and xf.shape[0] >= 64
+                and self.cmp_wkv.weight.dtype == self.cmp_wgate.weight.dtype
+            ):
+                fused = F.linear(xf, self._get_fused_cmp_weight())
+                width = self.cmp_wkv.weight.shape[0]
+                return fused[..., :width], fused[..., width:]
             return self.cmp_wkv(xf), self.cmp_wgate(xf)
         return self.cmp_wkv(x), None
 
@@ -501,6 +520,16 @@ class DeepseekV41Attention(Attention):
 
     def indexer_weights(self, x: torch.Tensor) -> torch.Tensor:
         scale = self.indexer.head_dim**-0.5 * self.indexer.n_heads**-0.5
+        if x.device.type == "npu" and self.indexer.weights_proj.bias is None:
+            w = self.indexer.weights_proj.weight
+            key = (w.data_ptr(), w._version, w.dtype, scale)
+            cached = getattr(self.indexer, "_scaled_weights_proj_cache", None)
+            if cached is None or cached[0] != key:
+                scaled = (w.detach().float() * scale).to(dtype=w.dtype).contiguous()
+                self.indexer._scaled_weights_proj_cache = (key, scaled)
+            else:
+                scaled = cached[1]
+            return F.linear(x, scaled)
         return self.indexer.weights_proj(x) * scale
 
 
