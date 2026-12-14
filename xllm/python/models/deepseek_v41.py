@@ -700,8 +700,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         attn_pre, attn_post, attn_comb = self.hc.hc_mixes(
             hidden, self.hc.hc_attn_fn, self.hc.hc_attn_scale, self.hc.hc_attn_base
         )
-        x = self.hc.hc_pre(hidden, pre_mix)
-        x = self.input_layernorm(x)
+        x = _hc_pre_rms_norm(self.hc, hidden, pre_mix, self.input_layernorm)
         x = self.self_attn(x, positions, cos_sin_cache)
         hidden = self.hc.hc_post(x, residual, attn_post, attn_comb)
 
@@ -709,11 +708,50 @@ class DeepseekV41DecoderLayer(nn.Module):
         ffn_pre, ffn_post, ffn_comb = self.hc.hc_mixes(
             hidden, self.hc.hc_ffn_fn, self.hc.hc_ffn_scale, self.hc.hc_ffn_base
         )
-        x = self.hc.hc_pre(hidden, attn_pre)
-        x = self.post_attention_layernorm(x)
+        x = _hc_pre_rms_norm(self.hc, hidden, attn_pre, self.post_attention_layernorm)
         x = self.mlp(x, input_ids) if isinstance(self.mlp, (DeepseekV41MoE, DeepseekV4MoE)) else self.mlp(x)
         hidden = self.hc.hc_post(x, residual, ffn_post, ffn_comb)
         return hidden, ffn_pre
+
+
+_V41_TRITON_HC_PRE_RMS_NORM: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor] | None | bool = (
+    False
+)
+
+
+def _get_v41_triton_hc_pre_rms_norm() -> (
+    Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], torch.Tensor] | None
+):
+    global _V41_TRITON_HC_PRE_RMS_NORM
+    if _V41_TRITON_HC_PRE_RMS_NORM is False:
+        import importlib.util
+
+        if importlib.util.find_spec("triton") is None:
+            _V41_TRITON_HC_PRE_RMS_NORM = None
+        else:
+            from xllm.python.kernels_npu.triton.hc_pre_rms_norm import hc_pre_rms_norm_triton
+
+            _V41_TRITON_HC_PRE_RMS_NORM = hc_pre_rms_norm_triton
+    return None if _V41_TRITON_HC_PRE_RMS_NORM is False else _V41_TRITON_HC_PRE_RMS_NORM
+
+
+def _hc_pre_rms_norm(
+    hc: DeepseekV41HyperConnection,
+    hidden: torch.Tensor,
+    pre_mix: torch.Tensor,
+    norm: RMSNorm,
+) -> torch.Tensor:
+    if (
+        hidden.device.type == "npu"
+        and hidden.ndim == 3
+        and hidden.size(1) == 4
+        and hidden.size(0) > 0
+        and hidden.dtype in (torch.bfloat16, torch.float16)
+    ):
+        triton_fn = _get_v41_triton_hc_pre_rms_norm()
+        if triton_fn is not None:
+            return triton_fn(hidden, pre_mix, norm.weight, norm.eps)
+    return norm(hc.hc_pre(hidden, pre_mix))
 
 
 class DeepseekV41Model(nn.Module):
@@ -850,8 +888,7 @@ class DeepseekV41Model(nn.Module):
                 engram_mask,
             )
             record_layer_event(layer_id)
-        merged = layers[-1].hc.hc_pre(hidden, pre_mix)
-        return self.norm(merged)
+        return _hc_pre_rms_norm(layers[-1].hc, hidden, pre_mix, self.norm)
 
 
 class DeepseekV41ForCausalLM(PyModelBase):
