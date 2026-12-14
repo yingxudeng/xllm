@@ -45,7 +45,7 @@ from xllm.python import kernels
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear
-from xllm.python.model_executor.forward_context import record_layer_event
+from xllm.python.model_executor.forward_context import in_acl_graph, record_layer_event
 from xllm.python.model_loader import QLinearWeightLoader
 from xllm.python.models.glm5_next import (
     Glm5NextConfig,
@@ -186,14 +186,25 @@ class Glm5NextMtpModel(nn.Module):
 
         carried = token_hidden if input_embedding is None else input_embedding.reshape(token_hidden.shape)
 
-        # Fuse the two eh-input RMSNorms + concat into one kernel.
-        eh = kernels.fused_eh_norm(
-            token_hidden,
-            carried,
-            self.enorm.weight,
-            self.hnorm.weight,
-            self.enorm.eps,
-        )
+        # Fuse the two eh-input RMSNorms + concat inside ACLGraph decode
+        # buckets where Triton avoids eager launch overhead and large-batch
+        # tail latency.
+        num_tokens = token_hidden.numel() // self.cfg.hidden_size
+        if (
+            token_hidden.device.type == "npu"
+            and in_acl_graph()
+            and 0 < num_tokens <= 512
+            and self.enorm.eps == self.hnorm.eps
+        ):
+            eh = kernels.fused_eh_norm(
+                token_hidden,
+                carried,
+                self.enorm.weight,
+                self.hnorm.weight,
+                self.enorm.eps,
+            )
+        else:
+            eh = torch.cat((self.enorm(token_hidden), self.hnorm(carried)), dim=-1)
         hidden_states = self.eh_proj(eh)
 
         batch_size, seq_len = hidden_states.shape[:2]
