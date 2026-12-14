@@ -1206,6 +1206,10 @@ class DeepseekV4MoE(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+_HC_HEAD_UNIT_CACHE: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
+_HC_HEAD_FN_CACHE: dict[int, tuple[int, int, torch.dtype, torch.Tensor]] = {}
+
+
 def _hc_head_merge(
     hidden: torch.Tensor,
     hc_head_fn: torch.Tensor,
@@ -1214,6 +1218,37 @@ def _hc_head_merge(
     cfg: DeepseekV4Config,
 ) -> torch.Tensor:
     """Merge HyperConnection streams with the shared target/draft algorithm."""
+    if (
+        hidden.device.type == "npu"
+        and hidden.dtype in (torch.bfloat16, torch.float16)
+        and hidden.dim() == 3
+        and hidden.numel() > 0
+        and getattr(kernels, "rms_norm", None) is not None
+    ):
+        num_tokens, hc_mult, hidden_size = hidden.shape
+        width = hc_mult * hidden_size
+        unit_key = (width, hidden.dtype, hidden.device)
+        unit_weight = _HC_HEAD_UNIT_CACHE.get(unit_key)
+        if unit_weight is None:
+            unit_weight = torch.ones(width, dtype=hidden.dtype, device=hidden.device)
+            _HC_HEAD_UNIT_CACHE[unit_key] = unit_weight
+
+        fn_key = id(hc_head_fn)
+        fn_ptr = hc_head_fn.data_ptr()
+        fn_ver = hc_head_fn._version
+        cached_fn = _HC_HEAD_FN_CACHE.get(fn_key)
+        if cached_fn is None or cached_fn[0] != fn_ptr or cached_fn[1] != fn_ver or cached_fn[2] != hidden.dtype:
+            fn_cast = hc_head_fn.detach().to(dtype=hidden.dtype).contiguous()
+            _HC_HEAD_FN_CACHE[fn_key] = (fn_ptr, fn_ver, hidden.dtype, fn_cast)
+        else:
+            fn_cast = cached_fn[3]
+
+        flattened = hidden.reshape(num_tokens, width)
+        normed = kernels.rms_norm(flattened, unit_weight, cfg.rms_norm_eps)
+        mixes = F.linear(normed, fn_cast).float()
+        weights = torch.sigmoid(mixes * hc_head_scale + hc_head_base) + cfg.hc_eps
+        return torch.bmm(weights.to(hidden.dtype).unsqueeze(1), hidden).squeeze(1)
+
     hidden_float = hidden.to(torch.float32)
     flattened = hidden_float.flatten(-2, -1)
     reciprocal_rms = torch.rsqrt(flattened.pow(2).mean(-1, keepdim=True) + cfg.rms_norm_eps)
