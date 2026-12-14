@@ -610,14 +610,36 @@ class DeepseekV41MoE(nn.Module):
             logits, scores = gate_values.chunk(2, dim=-1)
         # Selection bias changes the chosen experts, not their routing weights.
         indices = logits.topk(self.topk, dim=-1).indices
-        weights = scores.gather(1, indices)
-        if self.norm_topk_prob and self.topk > 1:
-            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
-        weights = weights * self.routed_scaling
+        triton_gather = None
+        if scores.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.moe_topk_norm import (
+                    supports_triton_moe_topk_gather_norm,
+                    triton_moe_topk_gather_norm,
+                )
+                from xllm.python.model_executor.forward_context import in_acl_graph
+
+                if supports_triton_moe_topk_gather_norm(scores, indices, in_graph=in_acl_graph()):
+                    triton_gather = triton_moe_topk_gather_norm
+            except Exception:
+                triton_gather = None
+        if triton_gather is not None:
+            weights, indices_i32 = triton_gather(
+                scores,
+                indices,
+                self.routed_scaling,
+                norm_topk_prob=self.norm_topk_prob,
+            )
+        else:
+            weights = scores.gather(1, indices)
+            if self.norm_topk_prob and self.topk > 1:
+                weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+            weights = weights * self.routed_scaling
+            indices_i32 = indices.to(torch.int32)
         y = kernels.grouped_moe_bf16(
             x,
             weights,
-            indices.to(torch.int32),
+            indices_i32,
             self.experts_w13.transpose(1, 2),
             self.experts_w2.transpose(1, 2),
             self.n_routed_experts,
