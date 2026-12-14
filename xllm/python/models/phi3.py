@@ -29,6 +29,7 @@ from typing import Any, cast
 import torch
 import torch.nn as nn
 
+from xllm.python import kernels
 from xllm.python.layers import (
     Attention,
     ColumnParallelLinear,
@@ -137,10 +138,21 @@ class Phi3MLP(GatedMLP):
         )
 
 
+def _supports_npu_rotary_mul(head_dim: int, dtype: torch.dtype, device: torch.device) -> bool:
+    return (
+        device.type == "npu"
+        and dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and head_dim > 0
+        and head_dim % 2 == 0
+    )
+
+
 class Phi3Attention(nn.Module):
     def __init__(self, cfg: Phi3Config, layer_id: int, device: torch.device) -> None:
         dtype = cfg.dtype
         super().__init__()
+        self._use_fused_qk_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device)
+        self._use_npu_rotary_mul = not self._use_fused_qk_rope and _supports_npu_rotary_mul(cfg.head_dim, dtype, device)
         self.layer_id = layer_id
         tp = cfg.tp_size
         self.num_heads = cfg.num_attention_heads // cfg.tp_size
@@ -187,8 +199,20 @@ class Phi3Attention(nn.Module):
         k = qkv[:, self.q_size : self.q_size + self.kv_size].view(num_tokens, self.num_kv_heads, self.head_dim)
         v = qkv[:, self.q_size + self.kv_size :]
 
-        q = apply_rotary_half(q, half_cos, half_sin)
-        k = apply_rotary_half(k, half_cos, half_sin)
+        if num_tokens > 0:
+            is_full_rope = half_cos.size(-1) == self.head_dim and half_sin.size(-1) == self.head_dim
+            if is_full_rope and q.dtype == half_cos.dtype == half_sin.dtype and self._use_fused_qk_rope:
+                q, k = kernels.apply_qk_rotary(q, k, half_cos, half_sin)
+            elif is_full_rope and q.dtype == half_cos.dtype == half_sin.dtype and self._use_npu_rotary_mul:
+                q = torch.ops.npu.npu_rotary_mul(q.unsqueeze(0), half_cos, half_sin).squeeze(0)
+                k = torch.ops.npu.npu_rotary_mul(k.unsqueeze(0), half_cos, half_sin).squeeze(0)
+            else:
+                if is_full_rope:
+                    half = self.head_dim // 2
+                    half_cos = half_cos.reshape(num_tokens, self.head_dim)[:, :half]
+                    half_sin = half_sin.reshape(num_tokens, self.head_dim)[:, :half]
+                q = apply_rotary_half(q, half_cos, half_sin)
+                k = apply_rotary_half(k, half_cos, half_sin)
 
         attn_out = self.attn(q.reshape(num_tokens, self.q_size), k.reshape(num_tokens, self.kv_size), v)
         return self.o_proj(attn_out)
@@ -256,6 +280,9 @@ class Phi3Model(nn.Module):
     def __init__(self, cfg: Phi3Config, device: torch.device) -> None:
         dtype = cfg.dtype
         super().__init__()
+        self._use_full_rope = kernels.has_fused_qk_rotary(cfg.head_dim, dtype, device) or _supports_npu_rotary_mul(
+            cfg.head_dim, dtype, device
+        )
         tp = cfg.tp_size
         self.embed_tokens = HiddenParallelEmbedding(
             cfg.vocab_size, cfg.hidden_size // tp, tp, dtype=dtype, device=device
@@ -283,6 +310,11 @@ class Phi3Model(nn.Module):
 
         positions = positions.to(torch.int64).contiguous()
         half_cos, half_sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions)
+        if self._use_full_rope:
+            head_dim = self.rotary.head_dim
+            num_tokens = half_cos.size(0)
+            half_cos = torch.cat((half_cos, half_cos), dim=-1).view(1, num_tokens, 1, head_dim)
+            half_sin = torch.cat((half_sin, half_sin), dim=-1).view(1, num_tokens, 1, head_dim)
         residual: torch.Tensor | None = None
         for i, layer in enumerate(self.layers):
             hidden, residual = layer(hidden, residual, half_cos, half_sin)
