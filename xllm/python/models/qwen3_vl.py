@@ -63,6 +63,7 @@ from xllm.python.models.qwen3 import (
     Qwen3Config,
     Qwen3DecoderLayer,
 )
+from xllm.python.models.vision_parallel import data_parallel_encode
 
 # ---------------------------------------------------------------------------
 # Vision config
@@ -86,9 +87,21 @@ class Qwen3VLVisionConfig:
     hidden_act: str = "gelu_pytorch_tanh"
     num_position_embeddings: int = 2304
     dtype: torch.dtype = torch.bfloat16
+    encoder_dp_size: int = 1
+    encoder_dp_rank: int = 0
+
+    def vision_parallel(self, text_parallel: ParallelLoadContext) -> ParallelLoadContext:
+        """Return unsharded parallel context when Vision Encoder DP is active."""
+        if self.encoder_dp_size > 1:
+            return ParallelLoadContext(0, 1)
+        return text_parallel
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Qwen3VLVisionConfig:
+    def from_dict(
+        cls,
+        d: dict[str, Any],
+        parallel_config: Mapping[str, Any] | None = None,
+    ) -> Qwen3VLVisionConfig:
         # PyCausalLM passes a flat ModelArgs dict (per REGISTER_MODEL_ARGS in
         # models/vlm/qwen3_vl.h): vision fields carry the ``mm_`` prefix. Fall
         # back to the nested HF ``vision_config.*`` layout for standalone tests.
@@ -120,6 +133,18 @@ class Qwen3VLVisionConfig:
                 )
             ),
             dtype=PyModelBase.resolve_dtype(d),
+            encoder_dp_size=(
+                int(parallel_config.get("tp_size", 1))
+                if parallel_config is not None
+                and bool(parallel_config.get("enable_mm_encoder_dp", d.get("enable_mm_encoder_dp", False)))
+                else 1
+            ),
+            encoder_dp_rank=(
+                int(parallel_config.get("tp_rank", 0))
+                if parallel_config is not None
+                and bool(parallel_config.get("enable_mm_encoder_dp", d.get("enable_mm_encoder_dp", False)))
+                else 0
+            ),
         )
 
 
@@ -738,6 +763,48 @@ class Qwen3VLModel(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def encode_qwen3_vision_data_parallel(
+    vision_model: Qwen3VLVisionTransformer,
+    vision_cfg: Qwen3VLVisionConfig,
+    pixel_values: torch.Tensor,
+    grid_thw: torch.Tensor,
+    *,
+    run_vision: Any = None,
+) -> torch.Tensor:
+    """Encode Qwen3-VL / Qwen3.5-VL media items across TP ranks using Vision Encoder DP.
+
+    Assigns whole images/videos largest-first by patch count so spatial 2-D
+    RoPE, position interpolation, and patch merging stay intact per item, then
+    AllGathers the merged (and optional DeepStack) embeddings across ranks.
+    """
+    if grid_thw.ndim != 2 or grid_thw.shape[1] != 3:
+        raise ValueError("Qwen3 vision expects [items, 3] grids")
+    merge_size = vision_cfg.spatial_merge_size
+    grids = grid_thw.tolist()
+    if any(t <= 0 or h <= 0 or w <= 0 or h % merge_size or w % merge_size for t, h, w in grids):
+        raise ValueError("Qwen3 vision grids must be positive and spatially divisible by the merge size")
+    patch_counts = [t * h * w for t, h, w in grids]
+    output_counts = [count // (merge_size * merge_size) for count in patch_counts]
+    output_dim = vision_cfg.out_hidden_size * (1 + len(vision_cfg.deepstack_visual_indexes))
+    encode_fn = vision_model if run_vision is None else run_vision
+
+    def _run_local(local_pixels: torch.Tensor, indices: list[int]) -> torch.Tensor:
+        return cast("torch.Tensor", encode_fn(local_pixels, grid_thw[indices]))
+
+    outputs = data_parallel_encode(
+        pixel_values,
+        patch_counts,
+        output_counts,
+        run_local=_run_local,
+        output_shape=(output_dim,),
+        rank=vision_cfg.encoder_dp_rank,
+        world_size=vision_cfg.encoder_dp_size,
+    )
+    if not outputs:
+        return pixel_values.new_empty((0, output_dim), dtype=vision_model.patch_embed.weight.dtype)
+    return torch.cat(outputs, dim=0)
+
+
 def _scatter_multimodal(
     inputs_embeds: torch.Tensor,
     deepstack_acc: torch.Tensor | None,
@@ -785,8 +852,9 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         super().__init__()
 
-        vision_cfg = Qwen3VLVisionConfig.from_dict(config)
+        vision_cfg = Qwen3VLVisionConfig.from_dict(config, parallel_config)
         text_cfg = Qwen3Config.from_dict(config, parallel_config)
+        self.vision_cfg = vision_cfg
         # Qwen3-VL uses multimodal RoPE (mRoPE): positions arrive as [3, N]
         # (time/height/width). Propagate mrope_section so the LLM can build the
         # mRoPE cos/sin table for prefill.
@@ -806,7 +874,9 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
 
         # Vision tower
         self.vision_model = Qwen3VLVisionTransformer(
-            vision_cfg, device, ParallelLoadContext(text_cfg.tp_rank, text_cfg.tp_size)
+            vision_cfg,
+            device,
+            vision_cfg.vision_parallel(ParallelLoadContext(text_cfg.tp_rank, text_cfg.tp_size)),
         )
         # Armed by configure_runtime when the worker runs graph execution.
         self._vision_graph_runner: VisionAclGraphRunner | None = None
@@ -855,11 +925,23 @@ class Qwen3VLForConditionalGeneration(PyModelBase):
             ``image_embeds`` of shape
             ``(total_image_tokens, out_hidden_size * (1 + num_deepstacks))``.
         """
-        if self._vision_graph_runner is not None:
-            return self._vision_graph_runner.execute(
-                pixel_values.to(self.vision_model.patch_embed.weight), vision_grid_dimensions(grid_thw)
+
+        def _run_local(local_pixels: torch.Tensor, local_grid: torch.Tensor) -> torch.Tensor:
+            if self._vision_graph_runner is not None:
+                return self._vision_graph_runner.execute(
+                    local_pixels.to(self.vision_model.patch_embed.weight), vision_grid_dimensions(local_grid)
+                )
+            return cast("torch.Tensor", self.vision_model(local_pixels, local_grid))
+
+        if self.vision_cfg.encoder_dp_size > 1:
+            return encode_qwen3_vision_data_parallel(
+                self.vision_model,
+                self.vision_cfg,
+                pixel_values,
+                grid_thw,
+                run_vision=_run_local,
             )
-        return cast("torch.Tensor", self.vision_model(pixel_values, grid_thw))
+        return _run_local(pixel_values, grid_thw)
 
     def get_input_embeddings(
         self,

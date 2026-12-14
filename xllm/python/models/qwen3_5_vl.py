@@ -24,25 +24,36 @@ import torch
 from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, StateDictLike
 from xllm.python.models.base import MultimodalEmbeddings
 from xllm.python.models.qwen3_5 import Qwen3_5ForCausalLM
-from xllm.python.models.qwen3_vl import Qwen3VLVisionConfig, Qwen3VLVisionTransformer
+from xllm.python.models.qwen3_vl import (
+    Qwen3VLVisionConfig,
+    Qwen3VLVisionTransformer,
+    encode_qwen3_vision_data_parallel,
+)
 
 
 class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
     def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
         vision_config = dict(config)
         vision_config.setdefault("mm_deepstack_visual_indexes", [])
-        vision_cfg = Qwen3VLVisionConfig.from_dict(vision_config)
+        vision_cfg = Qwen3VLVisionConfig.from_dict(vision_config, parallel_config)
         if vision_cfg.deepstack_visual_indexes:
             raise ValueError("Qwen3.5 VLM does not support DeepStack visual indexes")
         if vision_cfg.out_hidden_size != config["hidden_size"]:
             raise ValueError("vision output dimension must match the language model hidden size")
         super().__init__(config, parallel_config, device)
+        self.vision_cfg = vision_cfg
         self.image_token_id = int(config.get("image_token_id", 248056))
         self.video_token_id = int(config.get("video_token_id", 248057))
-        self.vision_model = Qwen3VLVisionTransformer(vision_cfg, device, ParallelLoadContext.from_config(self.cfg))
+        self.vision_model = Qwen3VLVisionTransformer(
+            vision_cfg,
+            device,
+            vision_cfg.vision_parallel(ParallelLoadContext.from_config(self.cfg)),
+        )
 
     def encode(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
         """Encode image patches or video frames with the shared vision tower."""
+        if self.vision_cfg.encoder_dp_size > 1:
+            return encode_qwen3_vision_data_parallel(self.vision_model, self.vision_cfg, pixel_values, grid_thw)
         return cast("torch.Tensor", self.vision_model(pixel_values, grid_thw))
 
     def get_input_embeddings(
