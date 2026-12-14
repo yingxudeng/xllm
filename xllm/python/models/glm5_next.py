@@ -914,7 +914,7 @@ class Glm5NextIndexer(nn.Module):
             # second [B, sub, n_heads, n_pools] fp32 allocation.
             slab = torch.relu_(slab)
             slab *= self.softmax_scale
-            pool_scores[:, start:end] = torch.einsum("bshp,bsh->bsp", slab, weights[:, start:end])
+            pool_scores[:, start:end] = torch.matmul(weights[:, start:end].unsqueeze(-2), slab).squeeze(-2)
             del slab
 
         if pool_keys.shape[1] != 0:
