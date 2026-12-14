@@ -320,6 +320,8 @@ DECLARE_bool(dit_debug_print);
 
 DECLARE_bool(dit_enable_vae_tiling);
 
+DECLARE_int64(dit_h3_vae_max_window_clips);
+
 DECLARE_bool(dit_sparse_attention_enabled);
 
 DECLARE_double(dit_sparse_attention_sparsity);

@@ -1,5 +1,7 @@
 include(cc_test)
 
+add_subdirectory(dit)
+
 add_library(native_library_registry_fixture SHARED
   native_library_registry_fixture.cpp)
 # Same rationale as the core/common fixtures: avoid the second glog.
