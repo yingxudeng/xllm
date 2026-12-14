@@ -82,6 +82,7 @@ from xllm.python.models.deepseek_v32 import (
     W8A8DynamicLinear,
     create_hadamard_matrix,
 )
+from xllm.python.npu_streams import shared_expert_stream
 
 _DSV4_COMPRESSOR_WKV_ALIASES = (
     "wkv.weight",
@@ -939,7 +940,14 @@ class DeepseekV4Indexer(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _record_stream(tensor: torch.Tensor, stream: object) -> None:
+    """Record ``stream`` use of ``tensor`` when the tensor lives on a device."""
+    if tensor.device.type != "cpu":
+        tensor.record_stream(stream)
+
+
 class DeepseekV4MoE(nn.Module):
+    _shared_expert_overlap_enabled = False
     """DeepSeek-V4 MoE with hash routing.
 
     Uses ``moe_gating_top_k_hash`` for routing (hash layers) or bias-based
@@ -1023,6 +1031,9 @@ class DeepseekV4MoE(nn.Module):
         # checkpoints.
         self.shared_expert_gate = nn.Linear(cfg.hidden_size, 1, bias=False, dtype=dtype, device=device)
         self.shared_expert_gate_is_loaded = False
+        self._shared_expert_overlap_enabled = device.type in ("npu", "privateuseone")
+        self._shared_expert_start_event: Any = None
+        self._shared_expert_done_event: Any = None
 
     def process_weights_after_loading(self) -> None:
         if self.w4a8_dynamic:
@@ -1109,6 +1120,9 @@ class DeepseekV4MoE(nn.Module):
             topk_weights = topk_weights * local_mask.to(topk_weights.dtype)
 
         # 3) Expert computation with pre-selected routing (EP-sharded).
+        shared_overlap_state = None
+        if self._shared_expert_overlap_enabled and self.cfg.n_shared_experts > 0:
+            shared_overlap_state = self._launch_shared_expert_overlap(hidden)
         if self.w4a8_dynamic:
             # W4A8_DYNAMIC uses the same two grouped GEMMs as C++
             # forward_expert: W4 GMM1 -> SwiGLU -> dynamic int8 -> W4 GMM2.
@@ -1182,10 +1196,10 @@ class DeepseekV4MoE(nn.Module):
                 self.cfg.swiglu_limit,
             )
         # 4) Shared experts + C++-ordered TP/EP reductions.
-        shared_out: torch.Tensor = self.shared_experts(hidden)
-        if self.shared_expert_gate_is_loaded:
-            shared_gate = torch.sigmoid(self.shared_expert_gate(hidden))
-            shared_out = shared_gate * shared_out
+        if shared_overlap_state is not None:
+            shared_out = self._finish_shared_expert_overlap(shared_overlap_state)
+        else:
+            shared_out = self._run_gated_shared_experts(hidden)
 
         if self.ep_size > 1:
             if self.moe_tp_size > 1:
@@ -1199,6 +1213,36 @@ class DeepseekV4MoE(nn.Module):
         if self.moe_tp_size > 1:
             distributed.moe_tp_all_reduce(output)
         return scatter_state.scatter(output)
+
+    def _run_gated_shared_experts(self, hidden: torch.Tensor) -> torch.Tensor:
+        shared_out: torch.Tensor = self.shared_experts(hidden)
+        if self.shared_expert_gate_is_loaded:
+            shared_gate = torch.sigmoid(self.shared_expert_gate(hidden))
+            shared_out = shared_gate * shared_out
+        return shared_out
+
+    def _launch_shared_expert_overlap(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Submit the shared expert to the side stream and return its join state."""
+        if self._shared_expert_start_event is None:
+            self._shared_expert_start_event = torch.npu.Event()
+            self._shared_expert_done_event = torch.npu.Event()
+        shared_stream = shared_expert_stream(hidden.device)
+        current_stream = torch.npu.current_stream()
+        self._shared_expert_start_event.record(current_stream)
+        shared_stream.wait_event(self._shared_expert_start_event)
+        _record_stream(hidden, shared_stream)
+        with torch.npu.stream(shared_stream):
+            shared = self._run_gated_shared_experts(hidden)
+            self._shared_expert_done_event.record(shared_stream)
+        return shared, hidden
+
+    def _finish_shared_expert_overlap(self, state: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        """Join the side-stream shared expert while retaining its input."""
+        shared, _worker_input = state
+        current = torch.npu.current_stream()
+        current.wait_event(self._shared_expert_done_event)
+        _record_stream(shared, current)
+        return shared
 
 
 # ---------------------------------------------------------------------------
