@@ -519,7 +519,37 @@ class DeepseekV41TorchMLP(nn.Module):
         self.w2 = nn.Linear(inter, cfg.hidden_size, bias=False, dtype=dtype, device=device)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return _swiglu_clamped(x, self.w1(x), self.w3(x), self.w2, self.swiglu_limit)
+        gate_proj, up_proj = _project_gate_up(self, self.w1, self.w3, x)
+        return _swiglu_clamped(x, gate_proj, up_proj, self.w2, self.swiglu_limit)
+
+
+def _project_gate_up(
+    owner: nn.Module,
+    w1: nn.Module,
+    w3: nn.Module,
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        x.device.type == "npu"
+        and isinstance(w1, nn.Linear)
+        and isinstance(w3, nn.Linear)
+        and w1.bias is None
+        and w3.bias is None
+        and w1.weight.dtype == w3.weight.dtype
+    ):
+        weight1 = w1.weight
+        weight3 = w3.weight
+        key = (weight1.data_ptr(), weight1._version, weight3.data_ptr(), weight3._version)
+        cached = getattr(owner, "_fused_w13_cache", None)
+        if cached is None or cached[0] != key:
+            fused_w = torch.cat((weight1.detach(), weight3.detach()), dim=0).contiguous()
+            owner._fused_w13_cache = (key, fused_w)
+        else:
+            fused_w = cached[1]
+        out = F.linear(x, fused_w)
+        width = weight1.shape[0]
+        return out[..., :width], out[..., width:]
+    return w1(x), w3(x)
 
 
 def _swiglu_clamped(
@@ -628,7 +658,8 @@ class DeepseekV41MoE(nn.Module):
         )
         if self.ep_size > 1:
             _distributed.moe_ep_all_reduce(y)
-        y += _swiglu_clamped(x, self.shared_w1(x), self.shared_w3(x), self.shared_w2, self.swiglu_limit).float()
+        shared_gate, shared_up = _project_gate_up(self, self.shared_w1, self.shared_w3, x)
+        y += _swiglu_clamped(x, shared_gate, shared_up, self.shared_w2, self.swiglu_limit).float()
         return scatter_state.scatter(y.type_as(x)).view(shape)
 
 
