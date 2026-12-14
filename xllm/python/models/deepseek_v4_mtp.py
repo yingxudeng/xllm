@@ -23,10 +23,11 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from xllm.python import kernels
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear
-from xllm.python.model_executor.forward_context import get_forward_context, record_layer_event
+from xllm.python.model_executor.forward_context import get_forward_context, in_acl_graph, record_layer_event
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
 from xllm.python.models.base import PyModelBase
 from xllm.python.models.deepseek_v4 import (
@@ -69,13 +70,31 @@ class DeepseekV4MtpLayer(DeepseekV4DecoderLayer):
         input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         hidden_size, hc_mult = self.cfg.hidden_size, self.cfg.hc_mult
-        embedded = self.e_proj(self.enorm(inputs_embeds))
         if previous_hidden_states.size(-1) == hc_mult * hidden_size:
+            embedded = self.e_proj(self.enorm(inputs_embeds))
             previous = self.hnorm(previous_hidden_states.reshape(-1, hidden_size))
             projected = self.h_proj(previous).reshape(-1, hc_mult, hidden_size)
             hidden = embedded.unsqueeze(1) + projected
         else:
-            fused = embedded + self.h_proj(self.hnorm(previous_hidden_states))
+            if (
+                inputs_embeds.device.type == "npu"
+                and in_acl_graph()
+                and inputs_embeds.shape == previous_hidden_states.shape
+                and inputs_embeds.numel() > 0
+                and self.enorm.eps == self.hnorm.eps
+            ):
+                eh_normed = kernels.fused_eh_norm(
+                    inputs_embeds,
+                    previous_hidden_states,
+                    self.enorm.weight,
+                    self.hnorm.weight,
+                    self.enorm.eps,
+                )
+                enormed, hnormed = eh_normed[:, :hidden_size], eh_normed[:, hidden_size:]
+            else:
+                enormed = self.enorm(inputs_embeds)
+                hnormed = self.hnorm(previous_hidden_states)
+            fused = self.e_proj(enormed) + self.h_proj(hnormed)
             hidden = fused.unsqueeze(1).repeat(1, hc_mult, 1)
         hidden = super().forward(hidden, input_ids)
         merged = _hc_head_merge(hidden, self.hc_head_fn, self.hc_head_base, self.hc_head_scale, self.cfg)
