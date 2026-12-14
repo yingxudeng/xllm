@@ -57,6 +57,22 @@ class KVShardLayout:
         return full_blocks * self.physical_block_size + owned_remainder
 
     def local_seq_lens(self, seq_lens: torch.Tensor) -> torch.Tensor:
+        if seq_lens.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.dcp_block_table import (
+                    supports_triton_local_seq_lens,
+                    triton_local_seq_lens,
+                )
+
+                if supports_triton_local_seq_lens(seq_lens, self.physical_block_size, self.dcp_size):
+                    return triton_local_seq_lens(
+                        seq_lens,
+                        self.physical_block_size,
+                        self.dcp_size,
+                        self.dcp_rank,
+                    )
+            except Exception:
+                pass
         logical = self.logical_block_size
         physical = self.physical_block_size
         full_blocks = torch.div(seq_lens, logical, rounding_mode="floor")
@@ -113,6 +129,17 @@ class KVShardLayout:
     ) -> torch.Tensor:
         if logical_block_table.dim() != 2:
             raise ValueError("indexer block table must be two-dimensional")
+        if logical_block_table.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.dcp_block_table import (
+                    supports_triton_expand_indexer_block_table,
+                    triton_expand_indexer_block_table,
+                )
+
+                if supports_triton_expand_indexer_block_table(logical_block_table, self.dcp_size):
+                    return triton_expand_indexer_block_table(logical_block_table, self.dcp_size)
+            except Exception:
+                pass
         shard_offsets = torch.arange(
             self.dcp_size,
             dtype=logical_block_table.dtype,
