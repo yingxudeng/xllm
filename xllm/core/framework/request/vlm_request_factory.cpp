@@ -523,22 +523,18 @@ VLMRequestFactory::prepare_chat_prompt(std::vector<Message> messages,
                                        MMInput mm_inputs,
                                        bool use_prompt_as_is,
                                        const OutputCallback& callback) {
+  MMData mm_data;
   if (mm_inputs.empty()) {
-    Timer load_timer;
-    const MMErrCode code = mm_input_transfer_->trans(messages, mm_inputs);
-    HISTOGRAM_OBSERVE(mm_input_loading_latency_milliseconds,
-                      static_cast<int64_t>(load_timer.elapsed_milliseconds()));
-    if (code != MMErrCode::SUCCESS) {
-      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
-                          MMErrToString(code),
+    const Status status = processor_->process_mm_input(
+        messages, *mm_input_transfer_, mm_inputs, mm_data);
+    if (!status.ok()) {
+      CALLBACK_WITH_ERROR(status.code(),
+                          status.message(),
                           sp.service_request_id,
                           sp.source_xservice_addr);
       return std::nullopt;
     }
-  }
-
-  MMData mm_data;
-  if (!mm_inputs.empty()) {
+  } else {
     Timer preprocess_timer;
     const bool processed = processor_->process_multimodal(mm_inputs, mm_data);
     HISTOGRAM_OBSERVE(

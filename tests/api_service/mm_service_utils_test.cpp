@@ -18,6 +18,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -224,6 +225,100 @@ TEST(MMServiceUtilsTest, BuildsValidMessages) {
   EXPECT_EQ(messages.back().reasoning_content, "previous thought");
   EXPECT_EQ(call->code(), StatusCode::OK);
   EXPECT_TRUE(call->error_message().empty());
+}
+
+TEST(MMServiceUtilsTest, ValidatesAndPropagatesUuid) {
+  auto add_url = [](proto::MMChatMessage& msg,
+                    const std::string& type,
+                    std::optional<std::string> uuid) {
+    auto* item = msg.add_content();
+    item->set_type(type);
+    if (type == "image_url") {
+      item->mutable_image_url()->set_url("http://img");
+    } else if (type == "video_url") {
+      item->mutable_video_url()->set_url("http://vid");
+    } else if (type == "audio_url") {
+      item->mutable_audio_url()->set_url("http://aud");
+    }
+    if (uuid.has_value()) {
+      item->set_uuid(*uuid);
+    }
+  };
+
+  {
+    SCOPED_TRACE("all url items with uuid and text ignores uuid");
+    proto::MMChatRequest req;
+    auto* msg = req.add_messages();
+    msg->set_role("user");
+    auto* text = msg->add_content();
+    text->set_type("text");
+    text->set_text("hello");
+    text->set_uuid("uuid-text");
+    add_url(*msg, "image_url", "uuid-img");
+    add_url(*msg, "video_url", "uuid-vid");
+
+    auto call = std::make_shared<FakeCall>();
+    std::vector<Message> out;
+    ASSERT_TRUE(build_messages(req.messages(), out, call, /*image_limit=*/8));
+    const auto& contents = std::get<MMContentVec>(out.front().content);
+    ASSERT_EQ(contents.size(), 3u);
+    EXPECT_FALSE(contents[0].uuid.has_value());
+    EXPECT_EQ(contents[1].uuid, std::optional<std::string>("uuid-img"));
+    EXPECT_EQ(contents[2].uuid, std::optional<std::string>("uuid-vid"));
+  }
+
+  {
+    SCOPED_TRACE("all url items without uuid");
+    proto::MMChatRequest req;
+    auto* msg = req.add_messages();
+    add_url(*msg, "image_url", std::nullopt);
+    add_url(*msg, "audio_url", std::nullopt);
+
+    auto call = std::make_shared<FakeCall>();
+    std::vector<Message> out;
+    ASSERT_TRUE(build_messages(req.messages(), out, call, /*image_limit=*/8));
+    const auto& contents = std::get<MMContentVec>(out.front().content);
+    EXPECT_FALSE(contents[0].uuid.has_value());
+    EXPECT_FALSE(contents[1].uuid.has_value());
+  }
+
+  {
+    SCOPED_TRACE("mixed uuid across modalities rejected");
+    proto::MMChatRequest req;
+    auto* msg = req.add_messages();
+    add_url(*msg, "image_url", "uuid-img");
+    add_url(*msg, "video_url", std::nullopt);
+
+    auto call = std::make_shared<FakeCall>();
+    std::vector<Message> out;
+    EXPECT_FALSE(build_messages(req.messages(), out, call, /*image_limit=*/8));
+    EXPECT_EQ(call->code(), StatusCode::INVALID_ARGUMENT);
+  }
+
+  {
+    SCOPED_TRACE("empty uuid rejected");
+    proto::MMChatRequest req;
+    auto* msg = req.add_messages();
+    add_url(*msg, "image_url", "");
+
+    auto call = std::make_shared<FakeCall>();
+    std::vector<Message> out;
+    EXPECT_FALSE(build_messages(req.messages(), out, call, /*image_limit=*/8));
+    EXPECT_EQ(call->code(), StatusCode::INVALID_ARGUMENT);
+  }
+
+  {
+    SCOPED_TRACE("embedding item with uuid rejected");
+    proto::MMChatRequest req;
+    auto* item = req.add_messages()->add_content();
+    item->set_type("image_embedding");
+    item->set_uuid("uuid-emb");
+
+    auto call = std::make_shared<FakeCall>();
+    std::vector<Message> out;
+    EXPECT_FALSE(build_messages(req.messages(), out, call, /*image_limit=*/8));
+    EXPECT_EQ(call->code(), StatusCode::INVALID_ARGUMENT);
+  }
 }
 
 }  // namespace

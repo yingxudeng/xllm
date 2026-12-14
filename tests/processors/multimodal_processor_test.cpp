@@ -402,5 +402,150 @@ TEST(MultimodalProcessorTest, BatchMatchesRealFastTokenizerSingleProcessing) {
   }
 }
 
+TEST(MultimodalProcessorTest,
+     CacheableProcessorUuidHitSkipsTransferAndValidatesModality) {
+  constexpr char kTinyPngDataUrl[] =
+      "data:image/png;base64,"
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQIHWP4z8AAAAMB"
+      "AQBb2/lEAAAAAElFTkSuQmCC";
+
+  class StubProcessor final : public MultimodalProcessorBase {
+   public:
+    bool process_prompt(std::string& /*prompt*/,
+                        MMData& /*mm_data*/,
+                        std::vector<int32_t>& /*token_ids*/,
+                        bool /*add_special_tokens*/) override {
+      return true;
+    }
+    bool process_prompt_tokens(MMData& /*mm_data*/,
+                               std::vector<int32_t>& /*token_ids*/) override {
+      return true;
+    }
+    bool process_multimodal(const MMInput& inputs,
+                            MMData& data) const override {
+      ++process_calls_;
+      MMItemVec items;
+      items.reserve(inputs.size());
+      for (const MMInputItem& input : inputs.items()) {
+        MMDataItem item(static_cast<MMType::Value>(input.type));
+        item.add("pixel_values",
+                 input.decode_image.defined() ? input.decode_image
+                                              : torch::ones({1, 3}));
+        if (input.hash_key.has_value()) {
+          item.mutable_state().mutable_schedule_data().key =
+              input.hash_key.value();
+        }
+        items.emplace_back(std::move(item));
+      }
+      data.set(MMType::IMAGE, std::move(items));
+      return true;
+    }
+    int32_t process_calls() const { return process_calls_; }
+
+   private:
+    mutable int32_t process_calls_ = 0;
+  };
+
+  auto inner = std::make_unique<StubProcessor>();
+  const StubProcessor* inner_ptr = inner.get();
+  CacheableMultimodalProcessor processor(std::move(inner),
+                                         /*max_cache_items=*/8);
+  MMInputTransfer transfer(/*offline=*/false);
+
+  auto make_msg = [](MMContent content, const std::string& uuid) {
+    content.uuid = uuid;
+    return std::vector<Message>{{"user", MMContentVec{std::move(content)}}};
+  };
+
+  // First request decodes real PNG data URL and caches under uuid="u1".
+  MMInput inputs1;
+  MMData out;
+  ASSERT_TRUE(
+      processor
+          .process_mm_input(
+              make_msg({"image_url", ImageURL{.url = kTinyPngDataUrl}}, "u1"),
+              transfer,
+              inputs1,
+              out)
+          .ok());
+  EXPECT_EQ(inner_ptr->process_calls(), 1);
+  ASSERT_EQ(out.items<MMItemVec>().size(), 1u);
+  EXPECT_EQ(out.items<MMItemVec>().front().state().schedule_data().key,
+            hash_string("u1", /*seed=*/0));
+
+  // Second request supplies an invalid URL with the same uuid="u1":
+  // must succeed because transfer + decode + preprocess are completely skipped.
+  MMInput inputs2;
+  MMData out2;
+  ASSERT_TRUE(
+      processor
+          .process_mm_input(
+              make_msg({"image_url", ImageURL{.url = "invalid://skip"}}, "u1"),
+              transfer,
+              inputs2,
+              out2)
+          .ok());
+  EXPECT_EQ(inner_ptr->process_calls(), 1);
+  ASSERT_EQ(out2.items<MMItemVec>().size(), 1u);
+  EXPECT_EQ(out2.items<MMItemVec>().front().state().schedule_data().key,
+            hash_string("u1", /*seed=*/0));
+  EXPECT_TRUE(torch::equal(
+      std::get<torch::Tensor>(
+          out.items<MMItemVec>().front().data().at("pixel_values")),
+      std::get<torch::Tensor>(
+          out2.items<MMItemVec>().front().data().at("pixel_values"))));
+
+  // Partial hit + miss preserves exact item ordering.
+  MMContent hit_item("image_url", ImageURL{.url = "invalid://skip"});
+  hit_item.uuid = "u1";
+  MMContent miss_item("image_url", ImageURL{.url = kTinyPngDataUrl});
+  miss_item.uuid = "u2";
+  MMInput inputs_mix;
+  MMData out_mix;
+  ASSERT_TRUE(processor
+                  .process_mm_input({{"user",
+                                      MMContentVec{std::move(hit_item),
+                                                   std::move(miss_item)}}},
+                                    transfer,
+                                    inputs_mix,
+                                    out_mix)
+                  .ok());
+  EXPECT_EQ(inner_ptr->process_calls(), 2);
+  ASSERT_EQ(out_mix.items<MMItemVec>().size(), 2u);
+  EXPECT_EQ(out_mix.items<MMItemVec>()[0].state().schedule_data().key,
+            hash_string("u1", /*seed=*/0));
+  EXPECT_EQ(out_mix.items<MMItemVec>()[1].state().schedule_data().key,
+            hash_string("u2", /*seed=*/0));
+
+  // Cached uuid reused with a different modality is rejected.
+  MMInput inputs3;
+  MMData out3;
+  EXPECT_EQ(
+      processor
+          .process_mm_input(
+              make_msg({"video_url", VideoURL{.url = "invalid://skip"}}, "u1"),
+              transfer,
+              inputs3,
+              out3)
+          .code(),
+      StatusCode::INVALID_ARGUMENT);
+
+  // Same uuid used with conflicting modalities in one request is rejected.
+  MMContent img("image_url", ImageURL{.url = kTinyPngDataUrl});
+  img.uuid = "u3";
+  MMContent vid("video_url", VideoURL{.url = "invalid://skip"});
+  vid.uuid = "u3";
+  MMInput inputs4;
+  MMData out4;
+  EXPECT_EQ(processor
+                .process_mm_input(
+                    {{"user", MMContentVec{std::move(img), std::move(vid)}}},
+                    transfer,
+                    inputs4,
+                    out4)
+                .code(),
+            StatusCode::INVALID_ARGUMENT);
+}
+
 }  // namespace
 }  // namespace xllm

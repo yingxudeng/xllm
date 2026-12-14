@@ -20,12 +20,15 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/common/message.h"
+#include "core/common/types.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 
 namespace xllm {
 class ModelArgs;
 class Tokenizer;
 class MMInput;
+class MMInputTransfer;
 class MMData;
 
 class MultimodalProcessorBase {
@@ -48,6 +51,10 @@ class MultimodalProcessorBase {
                                      std::vector<int32_t>& token_ids) = 0;
   virtual bool process_multimodal(const MMInput& inputs,
                                   MMData& data) const = 0;
+  virtual Status process_mm_input(const std::vector<Message>& messages,
+                                  MMInputTransfer& transfer,
+                                  MMInput& inputs,
+                                  MMData& out) const;
 };
 
 std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(

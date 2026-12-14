@@ -18,6 +18,7 @@ limitations under the License.
 #include <utility>
 
 #include "common/metrics.h"
+#include "core/framework/multimodal/mm_input.h"
 #include "core/framework/tokenizer/tokenizer.h"
 #include "util/timer.h"
 
@@ -37,6 +38,34 @@ std::vector<bool> MultimodalProcessorBase::process_prompts(
         prompts[i], mm_data[i], token_ids[i], add_special_tokens);
   }
   return processed;
+}
+
+Status MultimodalProcessorBase::process_mm_input(
+    const std::vector<Message>& messages,
+    MMInputTransfer& transfer,
+    MMInput& inputs,
+    MMData& out) const {
+  Timer load_timer;
+  const MMErrCode code = transfer.trans(messages, inputs);
+  HISTOGRAM_OBSERVE(mm_input_loading_latency_milliseconds,
+                    static_cast<int64_t>(load_timer.elapsed_milliseconds()));
+  if (code != MMErrCode::SUCCESS) {
+    const std::string error_message = MMErrToString(code);
+    LOG(ERROR) << error_message;
+    return {StatusCode::INVALID_ARGUMENT, error_message};
+  }
+  if (!inputs.empty()) {
+    Timer preprocess_timer;
+    const bool processed = process_multimodal(inputs, out);
+    HISTOGRAM_OBSERVE(
+        mm_preprocess_latency_milliseconds,
+        static_cast<int64_t>(preprocess_timer.elapsed_milliseconds()));
+    if (!processed) {
+      return {StatusCode::INVALID_ARGUMENT,
+              "Failed to process multimodal input."};
+    }
+  }
+  return {};
 }
 
 MultimodalProcessorPipeline::MultimodalProcessorPipeline(

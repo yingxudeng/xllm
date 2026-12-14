@@ -42,7 +42,7 @@ MMErrCode MMHandlerBase::process(const MMContent& content,
   code = this->decode(content, input);
   if (code != MMErrCode::SUCCESS) return code;
 
-  if (!input.raw_data.empty()) {
+  if (!content.uuid.has_value() && !input.raw_data.empty()) {
     input.hash_key = hash_string(input.raw_data);
   }
 

@@ -19,8 +19,14 @@ limitations under the License.
 
 #include <cstddef>
 #include <optional>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "core/common/metrics.h"
+#include "core/util/hash_util.h"
+#include "core/util/timer.h"
 
 namespace xllm {
 namespace {
@@ -153,6 +159,108 @@ void CacheableMultimodalProcessor::assemble(
   }
 
   data.set(full_type, std::move(full_items));
+}
+
+Status CacheableMultimodalProcessor::process_mm_input(
+    const std::vector<Message>& messages,
+    MMInputTransfer& transfer,
+    MMInput& inputs,
+    MMData& out) const {
+  std::vector<std::optional<MMDataItem>> slots;
+  std::vector<bool> skip_items;
+  std::unordered_map<std::string_view, MMType> seen_uuid_types;
+  bool any_non_skipped = false;
+
+  // Pre-fetch client-supplied uuid hits before transfer so hits skip download,
+  // decoding, raw hashing, and preprocessing altogether.
+  for (const Message& message : messages) {
+    const auto* mmc = std::get_if<MMContentVec>(&message.content);
+    if (mmc == nullptr) {
+      continue;
+    }
+    for (const MMContent& content : *mmc) {
+      if (content.type == "text") {
+        continue;
+      }
+      const MMType expected_type = raw_content_type_to_mm_type(content.type);
+      if (expected_type != MMType::NONE && content.uuid.has_value()) {
+        const std::string_view uuid_view = content.uuid.value();
+        auto [it, inserted] = seen_uuid_types.emplace(uuid_view, expected_type);
+        if (!inserted && it->second != expected_type) {
+          LOG(ERROR) << "Multimodal input uuid used with conflicting "
+                        "modalities within the same request.";
+          return {StatusCode::INVALID_ARGUMENT,
+                  "Multimodal input uuid cannot be reused across different "
+                  "modalities."};
+        }
+        std::optional<MMDataItem> hit =
+            cache_->lookup(hash_string(uuid_view, /*seed=*/0));
+        if (hit.has_value()) {
+          if (hit->type() != expected_type) {
+            LOG(ERROR) << "Multimodal input uuid matched cached item with "
+                          "different modality.";
+            return {StatusCode::INVALID_ARGUMENT,
+                    "Multimodal input uuid was cached with a different "
+                    "modality."};
+          }
+          slots.emplace_back(std::move(hit.value()));
+          skip_items.emplace_back(true);
+          continue;
+        }
+      }
+      slots.emplace_back(std::nullopt);
+      skip_items.emplace_back(false);
+      any_non_skipped = true;
+    }
+  }
+
+  if (slots.empty()) {
+    return {};
+  }
+
+  if (!any_non_skipped) {
+    assemble(slots, {}, out);
+    return {};
+  }
+
+  Timer load_timer;
+  const MMErrCode code = transfer.trans(messages, inputs, skip_items);
+  HISTOGRAM_OBSERVE(mm_input_loading_latency_milliseconds,
+                    static_cast<int64_t>(load_timer.elapsed_milliseconds()));
+  if (code != MMErrCode::SUCCESS) {
+    const std::string error_message = MMErrToString(code);
+    LOG(ERROR) << error_message;
+    return {StatusCode::INVALID_ARGUMENT, error_message};
+  }
+
+  MMInput miss_inputs;
+  auto& transferred = inputs.mutable_items();
+  CHECK_EQ(transferred.size(), skip_items.size());
+  miss_inputs.reserve(transferred.size());
+  for (size_t i = 0; i < transferred.size(); ++i) {
+    if (!skip_items[i]) {
+      miss_inputs.insert(std::move(transferred[i]));
+    }
+  }
+
+  MMItemVec miss_items;
+  if (!miss_inputs.empty()) {
+    Timer preprocess_timer;
+    MMData miss_data;
+    const bool ok = process_multimodal(miss_inputs, miss_data);
+    HISTOGRAM_OBSERVE(
+        mm_preprocess_latency_milliseconds,
+        static_cast<int64_t>(preprocess_timer.elapsed_milliseconds()));
+    if (!ok) {
+      return {StatusCode::INVALID_ARGUMENT,
+              "Failed to process multimodal input."};
+    }
+    CHECK_EQ(miss_data.items<MMItemVec>().size(), miss_inputs.size())
+        << "Multimodal processor returned mismatched item count.";
+    miss_items = std::move(miss_data.items<MMItemVec>());
+  }
+  assemble(slots, std::move(miss_items), out);
+  return {};
 }
 
 }  // namespace xllm

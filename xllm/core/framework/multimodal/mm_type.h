@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace xllm {
@@ -52,6 +53,19 @@ class MMType {
 
 // Only valid for IMAGE / VIDEO / AUDIO multimodal items.
 std::string get_embedding_key(MMType type);
+
+inline MMType raw_content_type_to_mm_type(std::string_view type) {
+  if (type == "image" || type == "image_url") {
+    return MMType::IMAGE;
+  }
+  if (type == "video" || type == "video_url") {
+    return MMType::VIDEO;
+  }
+  if (type == "audio" || type == "audio_url") {
+    return MMType::AUDIO;
+  }
+  return MMType::NONE;
+}
 
 struct ImageMetadata {
   int32_t height = 0;

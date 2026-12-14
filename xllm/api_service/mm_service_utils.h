@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -95,6 +96,9 @@ bool build_messages(const google::protobuf::RepeatedPtrField<
   out_messages.clear();
   out_messages.reserve(req_messages.size());
 
+  // Disallow mixing uuid and raw-hash cache keys within one request.
+  std::optional<bool> url_uuid_mode;
+
   for (const auto& req_message : req_messages) {
     MMContentVec contents;
 
@@ -135,6 +139,34 @@ bool build_messages(const google::protobuf::RepeatedPtrField<
       } else {
         call->finish_with_error(StatusCode::INVALID_ARGUMENT,
                                 "message content type is invalid.");
+        return false;
+      }
+
+      const bool is_url_item = item.type() == "image_url" ||
+                               item.type() == "video_url" ||
+                               item.type() == "audio_url";
+      if (is_url_item) {
+        if (item.has_uuid()) {
+          if (item.uuid().empty()) {
+            call->finish_with_error(StatusCode::INVALID_ARGUMENT,
+                                    "Multimodal input uuid must not be empty.");
+            return false;
+          }
+          contents.back().uuid = item.uuid();
+        }
+        if (!url_uuid_mode.has_value()) {
+          url_uuid_mode = item.has_uuid();
+        } else if (*url_uuid_mode != item.has_uuid()) {
+          call->finish_with_error(
+              StatusCode::INVALID_ARGUMENT,
+              "Multimodal inputs must either all carry a uuid or none carry "
+              "one; mixing uuid and non-uuid media is not supported.");
+          return false;
+        }
+      } else if (item.type() != "text" && item.has_uuid()) {
+        call->finish_with_error(
+            StatusCode::INVALID_ARGUMENT,
+            "Multimodal embedding inputs do not support uuid.");
         return false;
       }
     }

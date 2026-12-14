@@ -94,6 +94,32 @@ MMPayload slice_payload(const MMContent& item, MMPayload& payload) {
   return MMPayload(std::move(buf));
 }
 
+void skip_payload(const MMContent& item, MMPayload& payload) {
+  std::string_view url;
+  if (item.type == "image_url") {
+    url = item.image_url.url;
+  } else if (item.type == "video_url") {
+    url = item.video_url.url;
+  } else if (item.type == "audio_url") {
+    url = item.audio_url.url;
+  } else {
+    return;
+  }
+  if (!is_binary_data_url(url)) {
+    return;
+  }
+  const size_t size = parse_binary_url_size(url);
+  if (size > 0 && !payload.skip(size)) {
+    LOG(ERROR) << "failed to skip " << size << " bytes from payload";
+  }
+}
+
+void apply_uuid_key(const MMContent& content, MMInputItem& item) {
+  if (content.uuid.has_value()) {
+    item.hash_key = hash_string(content.uuid.value(), /*seed=*/0);
+  }
+}
+
 }  // namespace
 
 bool MMInput::foreach (MMInputItem::IVisitor& v) const {
@@ -107,42 +133,69 @@ bool MMInput::foreach (MMInputItem::IVisitor& v) const {
 
 MMInputTransfer::MMInputTransfer(bool offline) {
   mm_handlers_ = std::make_unique<MMHandlerSet>(offline);
-  threadpool_ = std::make_unique<ThreadPool>(/*num_threads=*/16,
-                                             /*cpu_binding=*/false,
-                                             /*name=*/"MMInputTransfer");
+}
+
+ThreadPool& MMInputTransfer::pool() {
+  std::call_once(pool_once_, [this] {
+    threadpool_ = std::make_unique<ThreadPool>(/*num_threads=*/16,
+                                               /*cpu_binding=*/false,
+                                               /*name=*/"MMInputTransfer");
+  });
+  return *threadpool_;
 }
 
 MMInputTransfer::~MMInputTransfer() {}
 
 MMErrCode MMInputTransfer::trans(const std::vector<Message>& messages,
                                  MMInput& inputs) {
+  return trans_impl(messages, inputs, /*skip_items=*/nullptr);
+}
+
+MMErrCode MMInputTransfer::trans(const std::vector<Message>& messages,
+                                 MMInput& inputs,
+                                 const std::vector<bool>& skip_items) {
+  return trans_impl(messages, inputs, &skip_items);
+}
+
+MMErrCode MMInputTransfer::trans_impl(const std::vector<Message>& messages,
+                                      MMInput& inputs,
+                                      const std::vector<bool>* skip_items) {
   inputs.clear();
   std::vector<MMInputItem> ins;
+  size_t item_offset = 0;
 
   for (size_t idx = 0; idx < messages.size(); ++idx) {
     const auto& message = messages[idx];
-    if (std::holds_alternative<std::string>(message.content)) {
+    const auto* mmc = std::get_if<MMContentVec>(&message.content);
+    if (mmc == nullptr) {
       continue;
     }
-    const auto& mmc = std::get<MMContentVec>(message.content);
 
-    MMErrCode code = this->trans_parallel(mmc, ins, inputs.payload());
+    MMErrCode code = this->trans_parallel(
+        *mmc, ins, inputs.payload(), skip_items, item_offset);
     if (code != MMErrCode::SUCCESS) {
       return code;
     }
 
+    item_offset += ins.size();
     inputs.insert(std::move(ins));
+  }
+  if (skip_items != nullptr) {
+    CHECK_EQ(item_offset, skip_items->size());
   }
   return MMErrCode::SUCCESS;
 }
 
 MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
                                           std::vector<MMInputItem>& inputs,
-                                          MMPayload& payload) {
+                                          MMPayload& payload,
+                                          const std::vector<bool>* skip_items,
+                                          size_t item_offset) {
   size_t mm_count =
       std::count_if(mmc.begin(), mmc.end(), [](const MMContent& item) {
         return item.type != "text";
       });
+  inputs.clear();
   inputs.resize(mm_count);
   std::vector<ProcessTask> tasks;
   tasks.reserve(mm_count);
@@ -151,6 +204,16 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
   for (size_t idx = 0; idx < mmc.size(); ++idx) {
     const std::string& type = mmc[idx].type;
     if (type == "text") {
+      continue;
+    }
+
+    const size_t global_idx = item_offset + out_idx;
+    if (skip_items != nullptr && global_idx < skip_items->size() &&
+        (*skip_items)[global_idx]) {
+      if (is_url_type(type)) {
+        skip_payload(mmc[idx], payload);
+      }
+      ++out_idx;
       continue;
     }
 
@@ -166,6 +229,9 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
       if (code != MMErrCode::SUCCESS) {
         return code;
       }
+      if (!inputs[out_idx].is_embedding()) {
+        apply_uuid_key(mmc[idx], inputs[out_idx]);
+      }
     }
     ++out_idx;
   }
@@ -176,18 +242,21 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
 
   std::atomic<MMErrCode> error{MMErrCode::SUCCESS};
   BlockingCounter counter(static_cast<int32_t>(tasks.size()));
+  ThreadPool& threadpool = pool();
   for (size_t i = 0; i < tasks.size(); ++i) {
-    threadpool_->schedule([&, i]() {
+    threadpool.schedule([&, i]() {
       if (error.load() == MMErrCode::SUCCESS) {
         ProcessTask& t = tasks[i];
-        const std::string& type = mmc[t.content_index].type;
+        const MMContent& content = mmc[t.content_index];
         MMErrCode code = mm_handlers_->process(
-            type, mmc[t.content_index], inputs[t.input_index], t.payload);
+            content.type, content, inputs[t.input_index], t.payload);
         if (code != MMErrCode::SUCCESS) {
           LOG(ERROR) << "process failed at input index " << t.input_index
-                     << ", type=" << type;
+                     << ", type=" << content.type;
           MMErrCode expected = MMErrCode::SUCCESS;
           error.compare_exchange_strong(expected, code);
+        } else if (!inputs[t.input_index].is_embedding()) {
+          apply_uuid_key(content, inputs[t.input_index]);
         }
       }
       counter.decrement_count();
@@ -195,28 +264,6 @@ MMErrCode MMInputTransfer::trans_parallel(const MMContentVec& mmc,
   }
   counter.wait();
   return error.load();
-}
-
-MMErrCode MMInputTransfer::trans(const MMContentVec& mmc,
-                                 std::vector<MMInputItem>& inputs,
-                                 MMPayload& payload) {
-  inputs.clear();
-  for (int idx = 0; idx < mmc.size(); ++idx) {
-    const auto& item = mmc[idx];
-    const auto& type = item.type;
-
-    if (type != "text") {
-      MMInputItem input;
-      MMErrCode code = mm_handlers_->process(type, item, input, payload);
-      if (code != MMErrCode::SUCCESS) {
-        return code;
-      }
-
-      inputs.emplace_back(std::move(input));
-    }
-  }
-
-  return MMErrCode::SUCCESS;
 }
 
 }  // namespace xllm

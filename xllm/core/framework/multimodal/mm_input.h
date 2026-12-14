@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstddef>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -90,6 +91,18 @@ struct MMPayload {
     return true;
   }
 
+  bool skip(size_t len) {
+    if (len == data.size() && offset == 0) {
+      data.clear();
+      return true;
+    }
+    if (data.size() - offset < len) {
+      return false;
+    }
+    offset += len;
+    return true;
+  }
+
   std::string data;
   size_t offset = 0;
 };
@@ -105,6 +118,11 @@ class MMInput {
   size_t size() const { return items_.size(); }
 
   const std::vector<MMInputItem>& items() const { return items_; }
+  std::vector<MMInputItem>& mutable_items() { return items_; }
+
+  void reserve(size_t count) { items_.reserve(count); }
+
+  void insert(MMInputItem input) { items_.emplace_back(std::move(input)); }
 
   void insert(std::vector<MMInputItem>&& inputs) {
     items_.insert(items_.end(),
@@ -183,20 +201,29 @@ class MMHandlerSet;
 class ThreadPool;
 class MMInputTransfer {
  public:
-  explicit MMInputTransfer(bool offline);
+  explicit MMInputTransfer(bool offline = false);
   ~MMInputTransfer();
 
   MMErrCode trans(const std::vector<Message>& messages, MMInput& inputs);
+  MMErrCode trans(const std::vector<Message>& messages,
+                  MMInput& inputs,
+                  const std::vector<bool>& skip_items);
 
  private:
+  MMErrCode trans_impl(const std::vector<Message>& messages,
+                       MMInput& inputs,
+                       const std::vector<bool>* skip_items);
   MMErrCode trans_parallel(const MMContentVec& mmc,
                            std::vector<MMInputItem>& inputs,
-                           MMPayload& payload);
-  MMErrCode trans(const MMContentVec& mmc,
-                  std::vector<MMInputItem>& inputs,
-                  MMPayload& payload);
+                           MMPayload& payload,
+                           const std::vector<bool>* skip_items,
+                           size_t item_offset);
+
+  // Lazily creates threadpool_ on first use so uuid cache hits avoid startup.
+  ThreadPool& pool();
 
   std::unique_ptr<MMHandlerSet> mm_handlers_;
+  std::once_flag pool_once_;
   std::unique_ptr<ThreadPool> threadpool_;
 };
 
