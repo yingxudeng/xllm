@@ -409,5 +409,63 @@ TEST(NpuCpCapabilityTest, PythonGlmMtpSupportsCpWithDecodeAclGraph) {
                    .has_value());
 }
 
+TEST(NpuCpCapabilityTest, PythonGlm53VlCpAdmitsVlmEngines) {
+  Options options;
+  options.model_impl(/*value=*/"python");
+  options.nnodes(/*value=*/8);
+  options.task_type("generate")
+      .cp_size(/*value=*/2)
+      .kv_split_size(/*value=*/1)
+      .dp_size(1)
+      .ep_size(1)
+      .instance_role(InstanceRole::DEFAULT)
+      .enable_graph(false)
+      .enable_chunked_prefill(false)
+      .enable_prefix_cache(false)
+      .enable_schedule_overlap(false);
+
+  // GLM-5.3-Flash-VL reuses Glm5NextModel's model-internal CP on VLM engines.
+  EXPECT_FALSE(
+      validate_context_parallel_config(options, EngineType::VLM, "glm5_next")
+          .has_value());
+  EXPECT_FALSE(
+      validate_context_parallel_config(options, EngineType::LLM, "glm5_next")
+          .has_value());
+
+  // Other VLM models stay outside the VLM CP allowlist, and only "glm5_next"
+  // has Python VLMSSM MTP CP admission.
+  EXPECT_TRUE(
+      validate_context_parallel_config(options, EngineType::VLM, "qwen3_5")
+          .has_value());
+
+  // Standalone VLMSSM with MTP is admitted; PD, aliases, and non-MTP spec
+  // remain refused.
+  options.speculative_algorithm("MTP");
+  EXPECT_FALSE(
+      validate_context_parallel_config(options, EngineType::VLMSSM, "glm5_next")
+          .has_value());
+  EXPECT_TRUE(validate_context_parallel_config(
+                  options, EngineType::VLMSSM, "glm5_3_flash")
+                  .has_value());
+  options.enable_disagg_pd(true).instance_role(InstanceRole::PREFILL);
+  EXPECT_EQ(validate_context_parallel_config(
+                options, EngineType::VLMSSM, "glm5_next"),
+            std::optional<std::string>(
+                "GLM-5.3-VL CP with MTP supports standalone execution only; "
+                "use DFlash2 with disaggregated PD"));
+
+  options.enable_disagg_pd(false).instance_role(InstanceRole::DEFAULT);
+  options.speculative_algorithm("Eagle3");
+  EXPECT_TRUE(
+      validate_context_parallel_config(options, EngineType::VLMSSM, "glm5_next")
+          .has_value());
+
+  // Native impl remains outside the Python VLM CP allowlist.
+  options.model_impl(/*value=*/"native");
+  EXPECT_TRUE(
+      validate_context_parallel_config(options, EngineType::VLM, "glm5_next")
+          .has_value());
+}
+
 }  // namespace
 }  // namespace xllm

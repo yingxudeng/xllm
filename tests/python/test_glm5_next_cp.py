@@ -95,7 +95,10 @@ def _make_model(events: list[str]) -> tuple[glm5_next.Glm5NextModel, list[_Decod
 def test_cp_model_loop_shards_rows_and_merges_final_hidden(with_embedding: bool) -> None:
     events: list[str] = []
     model, layers = _make_model(events)
-    cp_context = SimpleNamespace(shard_valid_mask=torch.tensor([True, False]))
+    cp_context = SimpleNamespace(
+        shard_valid_mask=torch.tensor([True, False]),
+        restore_index=torch.arange(4),
+    )
     merged_output = torch.tensor([[13.0], [23.0], [33.0], [43.0]])
 
     def shard_rows(hidden: torch.Tensor, context: object) -> torch.Tensor:
@@ -684,3 +687,114 @@ def test_model_captures_selected_layer_streams_before_final_normalization() -> N
     torch.testing.assert_close(hidden, torch.tensor([[5.0], [7.0]]))
     torch.testing.assert_close(captured, torch.tensor([[5.0], [7.0]]))
     assert len(collapses) == 2
+def test_cp_input_contract_rejects_misaligned_rows() -> None:
+    model, _ = _make_model([])
+    context = SimpleNamespace(restore_index=torch.arange(4))
+    hidden = torch.zeros(4, 1)
+    positions = torch.zeros(4, dtype=torch.int32)
+    mask = torch.ones(4, dtype=torch.bool)
+
+    model._validate_cp_inputs(hidden, positions, mask, context)
+
+    with pytest.raises(ValueError, match="global, unsharded"):
+        model._validate_cp_inputs(torch.zeros(3, 1), positions, mask, context)
+    with pytest.raises(ValueError, match="one position id"):
+        model._validate_cp_inputs(hidden, torch.zeros(8, dtype=torch.int32), mask, context)
+    with pytest.raises(ValueError, match="one attention mask"):
+        model._validate_cp_inputs(hidden, positions, torch.ones(8, dtype=torch.bool), context)
+
+
+def test_bf16_cp_moe_uses_sharded_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    hidden = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    cfg = glm5_next.Glm5NextConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        moe_intermediate_size=8,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        n_group=1,
+        topk_group=1,
+        cp_size=2,
+        cp_rank=0,
+        tp_size=1,
+        tp_rank=0,
+        ep_size=1,
+        ep_rank=0,
+        dp_size=1,
+        dp_rank=0,
+        moe_tp_size=1,
+        dtype=torch.float32,
+    )
+    layer = glm5_next.Glm5NextMoE(cfg, torch.device("cpu"))
+    layer.use_w8a8 = False
+
+    shard_indices = torch.tensor([0, 3, 0])
+    valid = torch.tensor([True, True, False])
+    context = SimpleNamespace(shard_gather_index=shard_indices, shard_valid_mask=valid)
+    local = hidden.index_select(0, shard_indices) * valid[:, None]
+    monkeypatch.setattr(
+        glm5_next, "get_forward_context_or_none", lambda context=context: SimpleNamespace(cp_context=context)
+    )
+    monkeypatch.setattr(glm5_next, "cp_merge_rows", lambda value, ctx: hidden.clone())
+    monkeypatch.setattr(
+        glm5_next,
+        "cp_shard_rows",
+        lambda value, ctx: value.index_select(0, shard_indices) * valid[:, None],
+    )
+    monkeypatch.setattr(
+        glm5_next.kernels,
+        "moe_gate_routing",
+        lambda *args, **kwargs: (torch.ones(4, 2), torch.zeros(4, 2, dtype=torch.int32)),
+        raising=False,
+    )
+
+    calls: list[torch.Tensor] = []
+
+    class _Experts(nn.Module):
+        def forward(self, flat: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> torch.Tensor:
+            assert topk_ids.dtype == torch.int64
+            calls.append(flat.clone())
+            return flat * 2.0
+
+    class _Shared(nn.Module):
+        def forward(self, value: torch.Tensor) -> torch.Tensor:
+            return value * 3.0
+
+    layer.experts = _Experts()
+    layer.shared_experts = _Shared()
+    monkeypatch.setattr(glm5_next, "reduce_and_scatter", lambda out, *args, **kwargs: out)
+
+    out = layer(local)
+    assert len(calls) == 1
+    torch.testing.assert_close(calls[0], hidden)
+    expected_global = hidden * 2.0 * layer.routed_scaling + hidden * 3.0
+    expected_local = expected_global.index_select(0, shard_indices) * valid[:, None]
+    torch.testing.assert_close(out, expected_local)
+
+
+def test_bf16_cp_with_ep_or_dp_stays_rejected() -> None:
+    cfg = glm5_next.Glm5NextConfig(
+        hidden_size=8,
+        intermediate_size=16,
+        moe_intermediate_size=8,
+        n_routed_experts=4,
+        n_shared_experts=1,
+        num_experts_per_tok=2,
+        n_group=1,
+        topk_group=1,
+        cp_size=2,
+        cp_rank=0,
+        tp_size=1,
+        tp_rank=0,
+        ep_size=2,
+        ep_rank=0,
+        dp_size=1,
+        dp_rank=0,
+        moe_tp_size=1,
+        dtype=torch.bfloat16,
+    )
+    layer = glm5_next.Glm5NextMoE(cfg, torch.device("cpu"))
+    layer.use_w8a8 = False
+    with pytest.raises(NotImplementedError, match="W8A8 expert weights only"):
+        layer(torch.zeros(2, 8, dtype=torch.bfloat16))

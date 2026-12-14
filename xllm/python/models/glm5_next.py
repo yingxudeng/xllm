@@ -1861,8 +1861,13 @@ class Glm5NextMoE(nn.Module):
             return layout.gather(local).reshape(hidden_states.shape)
         if self.use_w8a8:
             return self._forward_w8a8(hidden_states)
+        # BF16 CP ships with the full expert set replicated on every CP rank;
+        # EP/DP dispatch shapes remain W8A8-only until BF16 expert grouping is
+        # validated on them.
+        if self.cfg.cp_size > 1 and self.cfg.ep_size == 1 and self.cfg.dp_size == 1:
+            return self._forward_bf16_sharded(hidden_states)
         if self.cfg.ep_size > 1 or self.cfg.dp_size > 1:
-            raise NotImplementedError("GLM-5.3-Flash ordinary EP/DP supports W8A8 expert weights only, not BF16")
+            raise NotImplementedError("GLM-5.3-Flash BF16 experts with EP/DP require W8A8 expert weights only")
         return self._forward_bf16_tp(hidden_states)
 
     def _forward_bf16_tp(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1876,7 +1881,17 @@ class Glm5NextMoE(nn.Module):
             distributed.all_reduce_(final)
         return final
 
-    def _forward_w8a8(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _forward_sharded(
+        self,
+        hidden_states: torch.Tensor,
+        routed_experts: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+    ) -> torch.Tensor:
+        """Routed experts on the shared TP/EP/DP/CP dispatch contract.
+
+        ``routed_experts(flat, topk_weights, topk_ids)`` owns the precision-
+        specific expert math; CP merge, shared-expert contribution, and
+        reduce/scatter steps below are identical for W8A8 and BF16 layouts.
+        """
         orig_shape = hidden_states.shape
         cp_context = getattr(get_forward_context_or_none(), "cp_context", None) if self.cfg.cp_size > 1 else None
         # Routed experts span the full MoE group, including CP ranks. Restore
@@ -1896,21 +1911,7 @@ class Glm5NextMoE(nn.Module):
             self.cfg.norm_topk_prob,
             routed_scaling_factor=1.0,
         )
-        # The V2 provider consumes [gate | up] columns and retains GLM clamp.
-        out = kernels.grouped_moe_with_selected_experts(
-            flat,
-            topk_weights,
-            topk_ids,
-            self.experts_w13,
-            self.experts_w2,
-            self.experts_w13_scale,
-            self.experts_w2_scale,
-            num_total_experts=self.num_experts,
-            start_expert_id=self.local_expert_start,
-            num_experts_per_rank=self.num_local_experts,
-            swiglu_limit=self.cfg.swiglu_limit,
-        )
-        out = (out * self.routed_scaling).float()
+        out = (routed_experts(flat, topk_weights, topk_ids) * self.routed_scaling).float()
         # Shared weights remain attention-TP sharded. Each DP group evaluates
         # only its own execution rows, contributing each shared shard once.
         # Reuse the routed buffer's local view: no shared gather, replication
@@ -1934,6 +1935,37 @@ class Glm5NextMoE(nn.Module):
         if cp_context is not None:
             out = cp_shard_rows(out, cp_context)
         return out.to(hidden_states.dtype).view(*orig_shape)
+
+    def _forward_w8a8(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """W8A8 clamped experts on the shared TP/EP/DP/CP dispatch contract."""
+        # The V2 provider consumes [gate | up] columns and retains GLM clamp.
+        return self._forward_sharded(
+            hidden_states,
+            lambda flat, topk_weights, topk_ids: kernels.grouped_moe_with_selected_experts(
+                flat,
+                topk_weights,
+                topk_ids,
+                self.experts_w13,
+                self.experts_w2,
+                self.experts_w13_scale,
+                self.experts_w2_scale,
+                num_total_experts=self.num_experts,
+                start_expert_id=self.local_expert_start,
+                num_experts_per_rank=self.num_local_experts,
+                swiglu_limit=self.cfg.swiglu_limit,
+            ),
+        )
+
+    def _forward_bf16_sharded(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """BF16 local experts under CP on the same dispatch contract.
+
+        ``moe_gate_routing`` returns int32 ``topk_ids``; ``Glm5NextExperts``
+        feeds them to ``F.one_hot`` / gather, which require int64.
+        """
+        return self._forward_sharded(
+            hidden_states,
+            lambda flat, topk_weights, topk_ids: self.experts(flat, topk_ids.long(), topk_weights),
+        )
 
     def _run_routed_sp(
         self,
@@ -2319,6 +2351,37 @@ class Glm5NextModel(nn.Module):
             transform=lambda streams: hc_head(streams).reshape(-1, hidden_size),
         )
 
+    def _validate_cp_inputs(
+        self,
+        hidden: torch.Tensor,
+        position_ids: Optional[torch.Tensor],
+        attention_mask: Optional[torch.Tensor],
+        cp_context: Any,
+    ) -> None:
+        """Reject CP inputs that model-internal shard/merge would misread.
+
+        The CP plan covers the full unsharded prefill query stream: every
+        entering tensor must match that row count rather than a narrowed shard
+        or packed multi-axis mRoPE position tensor.
+        """
+        total_global = cp_context.restore_index.numel()
+        hidden_rows = hidden.numel() // self.cfg.hidden_size
+        if hidden_rows != total_global:
+            raise ValueError(
+                "GLM-5.3 CP requires global, unsharded input embeddings: "
+                f"hidden rows={hidden_rows}, cp rows={total_global}"
+            )
+        if position_ids is not None and position_ids.numel() != total_global:
+            raise ValueError(
+                "GLM-5.3 CP requires one position id per global query row: "
+                f"positions={tuple(position_ids.shape)}, cp rows={total_global}"
+            )
+        if attention_mask is not None and attention_mask.numel() != total_global:
+            raise ValueError(
+                "GLM-5.3 CP requires one attention mask entry per global query "
+                f"row: mask={tuple(attention_mask.shape)}, cp rows={total_global}"
+            )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -2344,6 +2407,7 @@ class Glm5NextModel(nn.Module):
         forward_context = get_forward_context_or_none() if is_eplv2 else get_forward_context()
         cp_context = getattr(forward_context, "cp_context", None)
         if cp_context is not None:
+            self._validate_cp_inputs(hidden, position_ids, attention_mask, cp_context)
             hidden = cp_shard_rows(hidden.view(-1, self.cfg.hidden_size), cp_context).unsqueeze(0)
             position_ids = cp_shard_positions(position_ids.reshape(-1), cp_context).unsqueeze(0).contiguous()
             attention_mask = cp_context.shard_valid_mask.unsqueeze(0)
@@ -2777,8 +2841,8 @@ class Glm5NextForCausalLM(PyModelBase):
             # Expert branch: probe exp0's gate_proj for a weight_scale tensor.
             # Real W8A8 checkpoints carry weight_scale; bf16 checkpoints do not.
             is_w8a8 = L.find(mlp + "experts.0.gate_proj.weight_scale") is not None
-            if not is_w8a8 and self.cfg.cp_size > 1:
-                raise NotImplementedError("GLM-5.3-Flash CP supports W8A8 expert weights only, not BF16")
+            if not is_w8a8 and self.cfg.expert_parallel_degree == 2:
+                raise NotImplementedError("GLM-5.3-Flash EPLv2 requires W8A8 expert weights, not BF16")
             if not is_w8a8 and (self.cfg.ep_size > 1 or self.cfg.dp_size > 1):
                 raise NotImplementedError("GLM-5.3-Flash ordinary EP/DP supports W8A8 expert weights only, not BF16")
             moe.use_w8a8 = is_w8a8

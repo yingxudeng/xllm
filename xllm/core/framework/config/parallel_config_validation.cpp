@@ -130,15 +130,24 @@ std::optional<std::string> validate_context_parallel_config(
   }
 
   if (Platform::is_npu()) {
-    if (engine_type != EngineType::LLM && engine_type != EngineType::SSM) {
-      return "Model-side CP supports only LLM text generation";
+    const bool is_python =
+        ModelConfig::is_python_model_impl(options.model_impl());
+    // GLM-5.3-Flash-VL reuses Glm5NextModel's model-internal CP (only
+    // "glm5_next" has Python VLM registry/loader entries today).
+    const bool is_python_glm5_next_vl =
+        is_python && model_type == "glm5_next" &&
+        (engine_type == EngineType::VLM || engine_type == EngineType::VLMSSM);
+    if (engine_type != EngineType::LLM && engine_type != EngineType::SSM &&
+        !is_python_glm5_next_vl) {
+      return "Model-side CP supports only LLM/SSM generation and supported "
+             "Python VLM CP models (glm5_next)";
     }
     if (options.task_type() != "generate") {
       return "Model-side CP supports only the generate task";
     }
-    const bool is_python =
-        ModelConfig::is_python_model_impl(options.model_impl());
-    if (engine_type == EngineType::SSM &&
+    const bool is_speculative_engine =
+        engine_type == EngineType::SSM || engine_type == EngineType::VLMSSM;
+    if (is_speculative_engine &&
         SpeculativeConfig::requires_aux_hidden_capture(
             options.speculative_algorithm()) &&
         (is_python || !is_deepseek_v4_family(model_type))) {
@@ -182,10 +191,20 @@ std::optional<std::string> validate_context_parallel_config(
                "kv_split_size=1";
       }
       if (is_glm5_next) {
-        if (engine_type == EngineType::SSM) {
+        // MTP drafts consume the target's merged hidden state on the VLM
+        // engine; admit standalone VLM+MTP CP while keeping disaggregated PD
+        // consistent with the VLM speculative PD whitelist.
+        const bool is_glm5_next_vl_mtp =
+            is_python_glm5_next_vl && SpeculativeConfig::is_mtp_algorithm(
+                                          options.speculative_algorithm());
+        if (is_speculative_engine && !is_glm5_next_vl_mtp) {
           return "Python GLM-5 Next CP does not support target-side "
                  "speculative "
                  "verification; run speculation on a cp_size=1 Decode instance";
+        }
+        if (is_glm5_next_vl_mtp && options.enable_disagg_pd()) {
+          return "GLM-5.3-VL CP with MTP supports standalone execution only; "
+                 "use DFlash2 with disaggregated PD";
         }
         if (options.ep_size() < 1 ||
             global_world_size % options.ep_size() != 0) {
