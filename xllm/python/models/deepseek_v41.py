@@ -1153,6 +1153,26 @@ _E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 _E2M1_MIDPOINT_EVEN_INDEX = (0, 2, 2, 4, 4, 6, 6)
 
 
+_TRITON_DEQUANT_FP4 = None
+_TRITON_DEQUANT_FP4_CHECKED = False
+
+
+def _get_triton_dequant_fp4():
+    global _TRITON_DEQUANT_FP4, _TRITON_DEQUANT_FP4_CHECKED
+    if not _TRITON_DEQUANT_FP4_CHECKED:
+        try:
+            from xllm.python.kernels_npu.triton.fp4_weight_dequant import (
+                supports_triton_dequant_fp4_group,
+                triton_dequant_fp4_group,
+            )
+
+            _TRITON_DEQUANT_FP4 = (supports_triton_dequant_fp4_group, triton_dequant_fp4_group)
+        except Exception:
+            _TRITON_DEQUANT_FP4 = None
+        _TRITON_DEQUANT_FP4_CHECKED = True
+    return _TRITON_DEQUANT_FP4
+
+
 def dequant_fp8_block(
     weight_e4m3: torch.Tensor,
     scale_u8: torch.Tensor,
@@ -1186,6 +1206,12 @@ def dequant_fp4_group(weight_i8: torch.Tensor, scale_u8: torch.Tensor) -> torch.
         raise ValueError(
             f"scale has {scale_u8.size(-1)} groups, expected {expected_groups} for K={in_dim} with group={group}"
         )
+    if weight_i8.device.type == "npu":
+        triton_ops = _get_triton_dequant_fp4()
+        if triton_ops is not None:
+            supports_fn, kernel_fn = triton_ops
+            if supports_fn(weight_i8, scale_u8):
+                return kernel_fn(weight_i8, scale_u8)
     scale = ue8m0_to_scale(scale_u8)
     packed = weight_i8 if weight_i8.dtype == torch.uint8 else weight_i8.view(torch.uint8)
     table = torch.tensor(_FP4_NIBBLE_VALUES, dtype=torch.float32, device=packed.device)
