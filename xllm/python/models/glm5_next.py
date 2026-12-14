@@ -891,7 +891,7 @@ class Glm5NextIndexer(nn.Module):
                     pool_valid = key_valid
                 else:
                     pool_keys, pool_indices, pool_valid = self.get_pooled_states(packed_states, key_valid)
-        weights = weights.float().mul_(self.n_heads**-0.5)
+        weights = weights.float().mul_((self.n_heads**-0.5) * self.softmax_scale)
         # Query-dim sub-chunking: each query row's logits are
         # q[row] @ pool_keys.T and its pool score a head-weighted sum of those
         # logits — independent of every other row — so slicing the query dim
@@ -910,10 +910,9 @@ class Glm5NextIndexer(nn.Module):
         for start in range(0, seq_len, sub):
             end = min(start + sub, seq_len)
             slab = torch.matmul(q_f[:, start:end], pool_keys_t)
-            # In-place relu/scale: bit-identical elementwise math, but avoids a
-            # second [B, sub, n_heads, n_pools] fp32 allocation.
+            # In-place relu avoids a second [B, sub, n_heads, n_pools] fp32 allocation;
+            # softmax_scale is folded into weights above to skip scaling the full 4-D slab.
             slab = torch.relu_(slab)
-            slab *= self.softmax_scale
             pool_scores[:, start:end] = torch.einsum("bshp,bsh->bsp", slab, weights[:, start:end])
             del slab
 
