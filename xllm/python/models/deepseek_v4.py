@@ -814,6 +814,7 @@ class DeepseekV4Indexer(nn.Module):
         self.softmax_scale = self.hadamard_scale * self.n_head**-0.5
         padded_dim = 1 << (self.head_dim - 1).bit_length()
         self.register_buffer("hadamard", create_hadamard_matrix(padded_dim, torch.bfloat16, device), persistent=False)
+        self._scaled_hadamard_cache: tuple[int, int, torch.dtype, float, torch.Tensor] | None = None
         # indexer q projection + scoring weights + compressor (K projection is
         # done by the compressor's wkv, so there is no separate wk/k_norm --
         # matches C++ DeepseekV4IndexerImpl).
@@ -923,6 +924,19 @@ class DeepseekV4Indexer(nn.Module):
         )
         return topk
 
+    def _get_scaled_hadamard(self) -> torch.Tensor:
+        hadamard = self.hadamard
+        ptr = hadamard.data_ptr()
+        version = hadamard._version
+        dtype = hadamard.dtype
+        scale = self.hadamard_scale
+        cached = self._scaled_hadamard_cache
+        if cached is None or cached[0] != ptr or cached[1] != version or cached[2] != dtype or cached[3] != scale:
+            scaled = (hadamard.detach().float() * scale).to(dtype=dtype).contiguous()
+            self._scaled_hadamard_cache = (ptr, version, dtype, scale, scaled)
+            return scaled
+        return cached[4]
+
     def _rotate_hadamard(self, x: torch.Tensor) -> torch.Tensor:
         hadamard = self.hadamard
         dim = x.size(-1)
@@ -930,6 +944,8 @@ class DeepseekV4Indexer(nn.Module):
         dim_padded = hadamard.size(0)
         if dim != dim_padded:
             x2d = torch.nn.functional.pad(x2d, (0, dim_padded - dim))
+        if x.device.type == "npu" and self.hadamard_scale != 1.0:
+            return torch.nn.functional.linear(x2d, self._get_scaled_hadamard())[:, :dim].reshape(x.shape)
         out = torch.nn.functional.linear(x2d, hadamard)[:, :dim].reshape(x.shape)
         return out * self.hadamard_scale if self.hadamard_scale != 1.0 else out
 

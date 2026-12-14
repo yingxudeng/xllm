@@ -1250,6 +1250,7 @@ class DeepseekV3Indexer(nn.Module):
             create_hadamard_matrix(self.head_dim, dtype, device),
             persistent=False,
         )
+        self._scaled_hadamard_cache: tuple[int, int, torch.dtype, torch.Tensor] | None = None
 
     def _init_projections(self, cfg: DeepseekV3Config | Glm52Config, device: torch.device) -> None:
         dtype = cfg.dtype
@@ -1261,6 +1262,18 @@ class DeepseekV3Indexer(nn.Module):
             dtype=dtype,
             device=device,
         )
+
+    def _get_scaled_hadamard(self) -> torch.Tensor:
+        hadamard = self.hadamard
+        ptr = hadamard.data_ptr()
+        version = hadamard._version
+        dtype = hadamard.dtype
+        cached = self._scaled_hadamard_cache
+        if cached is None or cached[0] != ptr or cached[1] != version or cached[2] != dtype:
+            scaled = (hadamard.detach().float() * (self.head_dim**-0.5)).to(dtype=dtype).contiguous()
+            self._scaled_hadamard_cache = (ptr, version, dtype, scaled)
+            return scaled
+        return cached[3]
 
     def _project_k_and_weights(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return self.wk_weights_proj(hidden).split([self.head_dim, self.n_head], dim=-1)
@@ -1313,8 +1326,11 @@ class DeepseekV3Indexer(nn.Module):
         k_scale = None
         use_quant_indexer = index_cache.dtype == torch.int8 and index_cache_scale is not None
         if use_quant_indexer:
-            rotation_scale = self.head_dim**-0.5
-            k = torch.matmul(k, self.hadamard) * rotation_scale
+            if k.device.type == "npu":
+                k = torch.matmul(k, self._get_scaled_hadamard())
+            else:
+                rotation_scale = self.head_dim**-0.5
+                k = torch.matmul(k, self.hadamard) * rotation_scale
             k, k_scale = kernels.dynamic_quant(k)
             assert k_scale is not None
             k_scale = k_scale.unsqueeze(-1).to(torch.float16)
@@ -1402,8 +1418,11 @@ class DeepseekV3Indexer(nn.Module):
             if pad_heads < 0:
                 raise RuntimeError(f"Indexer expected index_n_heads<={required_q_heads}, got {self.n_head}")
 
-            rotation_scale = self.head_dim**-0.5
-            q = torch.matmul(q, self.hadamard) * rotation_scale
+            if q.device.type == "npu":
+                q = torch.matmul(q, self._get_scaled_hadamard())
+            else:
+                rotation_scale = self.head_dim**-0.5
+                q = torch.matmul(q, self.hadamard) * rotation_scale
             q, q_scale = kernels.dynamic_quant(q)
             assert q_scale is not None
             q_scale = q_scale.to(torch.float16)
