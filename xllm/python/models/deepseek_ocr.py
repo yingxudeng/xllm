@@ -416,7 +416,23 @@ class SamVisionTower(nn.Module):
         x = x + self._abs_pos(x.size(1))
         for blk in self.blocks:
             x = blk(x)
-        x = self.neck(x.permute(0, 3, 1, 2))
+        if (
+            x.device.type == "npu"
+            and len(self.neck) == 4
+            and isinstance(self.neck[0], nn.Conv2d)
+            and self.neck[0].kernel_size == (1, 1)
+            and self.neck[0].stride == (1, 1)
+            and self.neck[0].padding == (0, 0)
+            and self.neck[0].dilation == (1, 1)
+            and self.neck[0].groups == 1
+            and isinstance(self.neck[1], LayerNorm2d)
+        ):
+            conv0, ln1, conv2, ln3 = self.neck
+            x = F.linear(x, conv0.weight.view(conv0.out_channels, conv0.in_channels), conv0.bias)
+            x = F.layer_norm(x, (ln1.weight.shape[0],), ln1.weight, ln1.bias, ln1.eps)
+            x = ln3(conv2(x.permute(0, 3, 1, 2)))
+        else:
+            x = self.neck(x.permute(0, 3, 1, 2))
         x = self.net_2(x)
         return self.net_3(x)
 
