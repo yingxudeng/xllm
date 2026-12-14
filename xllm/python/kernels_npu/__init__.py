@@ -55,6 +55,7 @@ _EXPORTS = {
         "grouped_linear",
         "prepare_quant_weight",
         "prepare_row_parallel_weight",
+        "prepare_weights_nz",
     ),
     "mla": (
         "MLA_PREPROCESS_V2_MAX_TOKENS",
@@ -199,6 +200,7 @@ __all__ = [
     "supports_fused_moe_gmm1",
     "prepare_row_parallel_weight",
     "prepare_quant_weight",
+    "prepare_weights_nz",
     "MLA_PREPROCESS_V2_MAX_TOKENS",
     "deepseek_mla_preprocess_decode",
     "deepseek_mla_preprocess_decode_dynamic",

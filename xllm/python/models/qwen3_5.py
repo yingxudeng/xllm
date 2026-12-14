@@ -23,7 +23,7 @@ from typing import Any, cast
 import torch
 import torch.nn as nn
 
-from xllm.python import distributed
+from xllm.python import distributed, kernels
 from xllm.python.layers import ColumnParallelLinear, HiddenParallelEmbedding
 from xllm.python.layers.flash_comm1 import FlashComm1MetadataBuilder, get_flash_comm1_context
 from xllm.python.layers.qwen3_5.common import PartialRotaryEmbedding
@@ -387,3 +387,11 @@ class Qwen3_5ForCausalLM(PyModelBase):
             tie_word_embeddings=self.cfg.tie_word_embeddings,
             embed_fallback=True,
         )
+        if self.device.type not in ("npu", "privateuseone") or self.cfg.dtype != torch.bfloat16:
+            return
+        if not hasattr(kernels, "prepare_weights_nz"):
+            return
+        self.lm_head.weight.data = kernels.prepare_weights_nz(self.lm_head.weight.data)
+        for layer in self.model.layers:
+            if hasattr(layer, "prepare_weights_nz"):
+                layer.prepare_weights_nz()

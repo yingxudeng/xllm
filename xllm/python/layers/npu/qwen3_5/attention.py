@@ -135,3 +135,8 @@ class NpuQwen3_5Attention(Qwen3_5Attention):
         )
         output = output * torch.sigmoid_(gate.view(num_tokens, self.q_size))
         return self.o_proj(output)
+
+    def prepare_weights_nz(self) -> None:
+        """Pack full-attention projections into fractal-NZ after weight load."""
+        self.qkv_proj.weight.data = kernels.prepare_weights_nz(self.qkv_proj.weight.data)
+        self.o_proj.weight.data = kernels.prepare_weights_nz(self.o_proj.weight.data)

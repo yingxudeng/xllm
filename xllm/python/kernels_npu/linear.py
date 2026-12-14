@@ -19,6 +19,8 @@ from __future__ import annotations
 import torch
 from xllm_kernel.ops.gemm import grouped_matmul, pack_fractal_nz
 
+from xllm.python.kernels_npu.weight_layout import format_cast_nz
+
 
 def grouped_linear(hidden: torch.Tensor, weights: list[torch.Tensor]) -> list[torch.Tensor]:
     """Project a shared input into separate contiguous outputs in one launch.
@@ -78,8 +80,22 @@ def prepare_quant_weight(
     return pack_fractal_nz(transposed)
 
 
+def prepare_weights_nz(weight: torch.Tensor) -> torch.Tensor:
+    """Cast one NPU matmul weight into the fractal-NZ layout.
+
+    Callers own the eligibility policy: dense BF16 weights pack here, while
+    INT8 weights follow ``prepare_quant_weight`` instead. A matrix with
+    N == 1 or K == 1 is returned unchanged because ``aclnnMatmulWeightNz``
+    rejects singleton matrix dimensions.
+    """
+    if weight.device.type == "cpu" or min(weight.shape[-2:]) <= 1:
+        return weight
+    return format_cast_nz(weight)
+
+
 __all__ = [
     "grouped_linear",
-    "prepare_row_parallel_weight",
     "prepare_quant_weight",
+    "prepare_row_parallel_weight",
+    "prepare_weights_nz",
 ]

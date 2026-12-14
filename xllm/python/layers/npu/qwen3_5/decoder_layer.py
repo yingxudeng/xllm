@@ -30,3 +30,10 @@ class NpuQwen3_5DecoderLayer(Qwen3_5DecoderLayer):
     sparse_moe_cls = NpuQwen3_5SparseMoEBlock
     normalization_cls = NpuGemmaRMSNorm
     dense_mlp_cls = FlashComm1GatedMLP
+
+    def prepare_weights_nz(self) -> None:
+        """Request fractal-NZ packing for this layer's eligible BF16 projections."""
+        if self.layer_type == "full_attention" and hasattr(self.self_attn, "prepare_weights_nz"):
+            self.self_attn.prepare_weights_nz()
+        if hasattr(self.mlp, "prepare_weights_nz"):
+            self.mlp.prepare_weights_nz()

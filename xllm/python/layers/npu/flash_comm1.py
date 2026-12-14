@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import torch
 
+from xllm.python import kernels
 from xllm.python.layers.flash_comm1 import get_flash_comm1_context
 from xllm.python.layers.gated_mlp import GatedMLP
 from xllm.python.layers.linear import RowParallelLinear
@@ -52,6 +53,11 @@ class FlashComm1RowParallelLinear(RowParallelLinear):
 
 class FlashComm1GatedMLP(GatedMLP):
     row_parallel_cls = FlashComm1RowParallelLinear
+
+    def prepare_weights_nz(self) -> None:
+        """Pack both dense projections into the fractal-NZ layout."""
+        self.gate_up_proj.weight.data = kernels.prepare_weights_nz(self.gate_up_proj.weight.data)
+        self.down_proj.weight.data = kernels.prepare_weights_nz(self.down_proj.weight.data)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         context = get_flash_comm1_context()
