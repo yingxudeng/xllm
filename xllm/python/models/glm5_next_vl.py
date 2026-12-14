@@ -167,6 +167,16 @@ class VisionRMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            hidden_states.device.type == "npu"
+            and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and hidden_states.dtype == self.weight.dtype
+            and hidden_states.numel() > 0
+        ):
+            npu_ops = getattr(torch.ops, "npu", None)
+            npu_rms_norm = getattr(npu_ops, "npu_rms_norm", None) if npu_ops is not None else None
+            if npu_rms_norm is not None:
+                return npu_rms_norm(hidden_states, self.weight, self.variance_epsilon)[0]
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
