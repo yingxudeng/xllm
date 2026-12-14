@@ -508,3 +508,146 @@ def test_mla_request_attention_checks_kernel_capability(separate_rope: bool) -> 
     assert mask[1, :, :, 7:].all()
     assert kernel.call_args.kwargs["actual_seq_lengths"] == [3, 6]
     assert kernel.call_args.kwargs["actual_seq_lengths_kv"] == [8, 8]
+
+
+def test_owner_group_dedup_gathers_unique_owners_and_reads_pages_directly() -> None:
+    owner_group = SimpleNamespace(size=lambda: 2)
+    backend = object.__new__(NpuPagedAttentionBackend)
+    backend._is_mla = True
+    backend._prefill_kv_owner_group = owner_group
+    backend.device = torch.device("cpu")
+    backend._block_table_i32 = torch.tensor([[3, 7, -1]], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        is_prefill=True,
+        is_chunked_prefill=False,
+        has_kv_shard=True,
+        kv_split_size=2,
+        kv_split_rank=0,
+        local_slot_mapping=torch.arange(4, dtype=torch.int64),
+        slot_mapping=torch.arange(4, dtype=torch.int64),
+    )
+    cp_context = SimpleNamespace(
+        cp_size=4,
+        query_index=torch.tensor([0, 1], dtype=torch.int64),
+        segment_seq_indices=torch.tensor([0], dtype=torch.int64),
+        q_cu_seqlens_tensor=torch.tensor([2], dtype=torch.int32),
+        segment_kv_seq_lens_tensor=torch.tensor([4], dtype=torch.int32),
+    )
+
+    def all_gather_owners(tensor: torch.Tensor, dim: int, world_size: int, group_name: str) -> torch.Tensor:
+        assert (dim, world_size, group_name) == (0, 4, "cp")
+        assert tensor.shape == (1,)
+        return torch.tensor([0, 0, 1, 1], dtype=torch.int64)
+
+    def fake_all_gather_into_tensor(output: torch.Tensor, local: torch.Tensor, group: object) -> None:
+        assert group is owner_group
+        output.copy_(torch.cat([local, local + 200], dim=0))
+
+    nope_cache = torch.arange(16, dtype=torch.float32).view(8, 2, 1)
+    rope_cache = (torch.arange(16, dtype=torch.float32) + 1000).view(8, 2, 1)
+    backend._kv_caches = [LayerCache(key=nope_cache, value=rope_cache)]
+    backend._metadata = metadata
+    backend._mla_cp_block_tables = {}
+    backend._mla_actual_seq_q = torch.tensor([2], dtype=torch.int32)
+    backend._mla_actual_seq_kv = torch.tensor([4], dtype=torch.int32)
+    backend.scale = 1.0
+
+    with (
+        patch.object(npu_paged_attention.distributed, "cp_world_size", return_value=4, create=True),
+        patch.object(npu_paged_attention.distributed, "all_gather", side_effect=all_gather_owners, create=True),
+        patch.object(
+            npu_paged_attention.dist,
+            "all_gather_into_tensor",
+            side_effect=fake_all_gather_into_tensor,
+        ) as gather_into,
+        patch(
+            "xllm.python.attention.npu_paged_attention.get_forward_context",
+            return_value=SimpleNamespace(cp_context=cp_context),
+        ),
+        patch("xllm.python.attention.npu_paged_attention.cp_gather_kv", side_effect=lambda t, _c: t),
+        patch.object(npu_paged_attention, "reshape_paged_cache"),
+        patch.object(
+            backend,
+            "_mla_sparse",
+            side_effect=lambda query, *_args, **_kwargs: torch.ones_like(query),
+        ) as sparse,
+    ):
+        backend._prepare_kv_shard_materialization(metadata)
+        assert backend._kv_owner_representatives is None
+        assert backend._cp_prefix_gather_group is owner_group
+        assert backend._cp_sfa_block_table.tolist() == [[0, 3, 1, 4, -1, -1]]
+        assert backend._sfa_page_layout is None
+
+        mat_nope, mat_bt = backend._materialize_cp_cache(nope_cache, metadata, cp_context)
+        assert mat_bt.tolist() == [[0, 1, 2, 3, -1, -1]]
+        torch.testing.assert_close(mat_nope[0], nope_cache[3])
+        torch.testing.assert_close(mat_nope[1], nope_cache[3] + 200)
+        torch.testing.assert_close(mat_nope[2], nope_cache[7])
+        torch.testing.assert_close(mat_nope[3], nope_cache[7] + 200)
+
+        out = backend.execute_mla(
+            torch.zeros(2, 1, 1),
+            torch.zeros(2, 1, 1),
+            torch.zeros(2, 1, 1),
+            torch.zeros(2, 1, 1),
+            Attention(num_heads=1, num_kv_heads=1, head_dim=2, scale=1.0, sliding_window=0, layer_id=0),
+            torch.zeros(2, 1, dtype=torch.int32),
+        )
+
+    assert gather_into.call_count == 3  # 1 index/materialize + 2 direct (nope + rope)
+    sparse_args = sparse.call_args.args
+    assert sparse_args[5].tolist() == [[0, 3, 1, 4, -1, -1]]
+    torch.testing.assert_close(sparse_args[2][0], nope_cache[3])
+    torch.testing.assert_close(sparse_args[2][3], nope_cache[3] + 200)
+    torch.testing.assert_close(sparse_args[3][1], rope_cache[7])
+    torch.testing.assert_close(sparse_args[3][4], rope_cache[7] + 200)
+    torch.testing.assert_close(out, torch.ones(2, 1, 1))
+
+
+def test_stable_sfa_layout_use_cache_view_and_dummy_prefill_reset() -> None:
+    dense_match = torch.tensor([[1, 0, 2], [4, 3, 5]], dtype=torch.int32)
+    reordered = torch.tensor([[2, 5, 0], [3, 1, 4]], dtype=torch.int32)
+
+    view_layout = _build_stable_sfa_page_layout(dense_match, allow_cache_view=True)
+    copy_layout = _build_stable_sfa_page_layout(reordered, allow_cache_view=True)
+    assert view_layout.use_cache_view is True
+    assert copy_layout.use_cache_view is False
+
+    nope_cache = torch.arange(16, dtype=torch.float32).view(8, 2, 1)
+    rope_cache = (torch.arange(16, dtype=torch.float32) + 100).view(8, 2, 1)
+    backend = object.__new__(NpuPagedAttentionBackend)
+    backend._is_mla = True
+    backend._uses_sparse_mla_with_rope = True
+    backend.device = torch.device("cpu")
+    backend._block_table_i32 = dense_match
+
+    metadata = SimpleNamespace(
+        is_prefill=True,
+        is_chunked_prefill=False,
+        has_kv_shard=False,
+        kv_split_size=1,
+        kv_split_rank=0,
+        is_dummy=False,
+    )
+    with patch.object(npu_paged_attention.distributed, "cp_world_size", return_value=2, create=True):
+        backend._prepare_kv_shard_materialization(metadata)
+        assert backend._sfa_page_layout is not None
+        assert backend._sfa_page_layout.use_cache_view is True
+        view_nope, view_rope, view_bt = backend._materialize_sfa_layout(nope_cache, rope_cache)
+        assert view_nope.data_ptr() == nope_cache.data_ptr()
+        assert view_rope.data_ptr() == rope_cache.data_ptr()
+        assert view_nope.shape[0] == 6
+        torch.testing.assert_close(view_bt, dense_match)
+
+        backend._block_table_i32 = reordered
+        backend._prepare_kv_shard_materialization(metadata)
+        assert backend._sfa_page_layout is not None
+        assert backend._sfa_page_layout.use_cache_view is False
+        copy_nope, copy_rope, _ = backend._materialize_sfa_layout(nope_cache, rope_cache)
+        assert copy_nope.data_ptr() != nope_cache.data_ptr()
+        torch.testing.assert_close(copy_nope[1], nope_cache[2])
+        torch.testing.assert_close(copy_rope[0], rope_cache[5])
+
+        metadata.is_dummy = True
+        backend._prepare_kv_shard_materialization(metadata)
+        assert backend._sfa_page_layout is None

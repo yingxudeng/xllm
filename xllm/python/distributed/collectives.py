@@ -59,7 +59,7 @@ else:
     _cuda_collectives = None
     _all_reduce = dist.all_reduce
 
-_GROUP_NAMES = frozenset(("tp", "dp", "moe_tp", "moe_ep", "cp", "layerwise", "dcp"))
+_GROUP_NAMES = frozenset(("tp", "dp", "moe_tp", "moe_ep", "cp", "layerwise", "dcp", "prefill_kv_owner"))
 # ``tp`` and ``moe_tp`` own a contiguous block of global ranks, while ``dp``,
 # ``moe_ep``, ``cp`` and ``dcp`` stride across those blocks. Both layouts follow
 # from how the caller derives a rank within each group, so a group's full
@@ -73,7 +73,7 @@ _GROUP_NAMES = frozenset(("tp", "dp", "moe_tp", "moe_ep", "cp", "layerwise", "dc
 # ranks from different requests. DCP then matches the DP-local ownership in
 # ParallelArgs::kv_split_rank.
 _CONTIGUOUS_GROUPS = frozenset(("tp", "moe_tp", "layerwise"))
-_STRIDED_COHORT_GROUPS = frozenset(("cp", "dcp"))
+_STRIDED_COHORT_GROUPS = frozenset(("cp", "dcp", "prefill_kv_owner"))
 
 _groups = {}
 _group_ranks = {}
@@ -369,8 +369,13 @@ def moe_ep_hccl_info(device: torch.device | str) -> tuple[str, int, int]:
     return comm_name, rank, world_size
 
 
+def named_group(group_name: str, device: torch.device | str) -> ProcessGroup | None:
+    """Return the registered process group for ``device``, or None if absent."""
+    return _groups.get((group_name, str(torch.device(device))))
+
+
 def dcp_group(device: torch.device | str) -> ProcessGroup | None:
-    return _groups.get(("dcp", str(torch.device(device))))
+    return named_group("dcp", device)
 
 
 class AllGatherContext(NamedTuple):

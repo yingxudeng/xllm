@@ -184,6 +184,26 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
     if (cp_size > 1) {
       init_process_group(/*group_name=*/"cp", cp_rank, cp_size, tp_size);
     }
+#if defined(USE_NPU)
+    if (!is_deepseek_v4 && model_args.enable_mla() && kv_split_size > 1 &&
+        kv_split_size < cp_size && cp_size % kv_split_size == 0) {
+      const parallel_state::ParallelTopology owner_topology(global_rank,
+                                                            global_world_size,
+                                                            dp_size,
+                                                            ep_size,
+                                                            cp_size,
+                                                            kv_split_size);
+      const auto& owner = owner_topology.dcp();
+      CHECK_EQ(owner_topology.tp_size(), tp_size)
+          << "Prefill KV owner topology must match attention TP";
+      CHECK_EQ(owner.rank, parallel_args.kv_split_rank())
+          << "Prefill KV owner topology must match KV cache shard ownership";
+      init_process_group(/*group_name=*/"prefill_kv_owner",
+                         owner.rank,
+                         kv_split_size,
+                         owner.ranks[1] - owner.ranks[0]);
+    }
+#endif
     if (!is_deepseek_v4 && (cp_size == 1 || is_glm5_2_family(model_type)) &&
         kv_split_size > 1) {
       const parallel_state::ParallelTopology dcp_topology(global_rank,

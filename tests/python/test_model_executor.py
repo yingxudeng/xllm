@@ -251,6 +251,7 @@ class TestCreateAttentionBackend:
         if model_type == "qwen3":
             assert isinstance(backend, StubAttentionBackend)
             assert backend.init_kwargs["device"] is device
+            assert "prefill_kv_owner_group" in backend.init_kwargs
             sfa_module.SfaDcpAttentionBackend.assert_not_called()
         else:
             assert backend is sfa_module.SfaDcpAttentionBackend.return_value

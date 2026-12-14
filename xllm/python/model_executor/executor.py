@@ -180,16 +180,18 @@ def _create_attention_backend(
             NpuPagedAttentionBackend,
         )
 
+        is_mla = bool(config.get("enable_mla", False))
         return NpuPagedAttentionBackend(
             num_heads=first_attention.num_heads,
             num_kv_heads=first_attention.num_kv_heads,
             head_dim=first_attention.head_dim,
             scale=first_attention.scale,
             sliding_window=first_attention.sliding_window,
-            is_mla=bool(config.get("enable_mla", False)),
+            is_mla=is_mla,
             device=device,
             dtype=dtype,
             causal=first_attention.causal,
+            prefill_kv_owner_group=distributed.named_group("prefill_kv_owner", device) if is_mla else None,
         )
     if current_platform.is_cuda():
         cache_dtype = config.get("kv_cache_dtype", "auto")
