@@ -37,6 +37,7 @@ from xllm.python.layers.moe_parallel import dp_gather_tokens
 from xllm.python.layers.rotary_embedding import RotaryEmbedding
 from xllm.python.model_executor.forward_context import (
     get_forward_context,
+    in_acl_graph,
     record_layer_event,
 )
 from xllm.python.model_loader import StateDictLike, W8A8WeightLoader
@@ -255,6 +256,27 @@ def _make_v41_linear(
     return nn.Linear(in_features, out_features, bias=False, dtype=dtype, device=device)
 
 
+_V41_HC_PRE_TRITON_EAGER_MIN_TOKENS = 256
+_V41_TRITON_HC_KERNELS: tuple[Callable[..., Any], Callable[..., Any]] | None | bool = False
+
+
+def _get_v41_triton_hc_kernels() -> tuple[Callable[..., Any], Callable[..., Any]] | None:
+    global _V41_TRITON_HC_KERNELS
+    if _V41_TRITON_HC_KERNELS is False:
+        import importlib.util
+
+        if importlib.util.find_spec("triton") is None:
+            _V41_TRITON_HC_KERNELS = None
+        else:
+            from xllm.python.kernels_npu.triton.hc_sinkhorn import (
+                hc_pre_4stream,
+                hc_split_sinkhorn,
+            )
+
+            _V41_TRITON_HC_KERNELS = (hc_split_sinkhorn, hc_pre_4stream)
+    return None if _V41_TRITON_HC_KERNELS is False else _V41_TRITON_HC_KERNELS
+
+
 def _hc_split_sinkhorn(
     mixes: torch.Tensor,
     hc_scale: torch.Tensor,
@@ -263,6 +285,17 @@ def _hc_split_sinkhorn(
     sinkhorn_iters: int,
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if (
+        mixes.device.type == "npu"
+        and mixes.ndim == 2
+        and mixes.shape[0] > 0
+        and hc_mult in (2, 4, 8)
+        and sinkhorn_iters >= 1
+        and mixes.shape[1] == 2 * hc_mult + hc_mult * hc_mult
+    ):
+        triton_hc = _get_v41_triton_hc_kernels()
+        if triton_hc is not None:
+            return triton_hc[0](mixes, hc_scale, hc_base, hc_mult, sinkhorn_iters, eps)
     pre = torch.sigmoid(mixes[:, :hc_mult] * hc_scale[0] + hc_base[:hc_mult]) + eps
     post = 2.0 * torch.sigmoid(mixes[:, hc_mult : 2 * hc_mult] * hc_scale[1] + hc_base[hc_mult : 2 * hc_mult])
     comb = mixes[:, 2 * hc_mult :].unflatten(-1, (hc_mult, hc_mult))
@@ -289,6 +322,18 @@ class DeepseekV41HyperConnection(_DeepseekHyperConnection):
         return _hc_split_sinkhorn(mixes, hc_scale, hc_base, self.hc_mult, self.sinkhorn_iters, self.hc_eps)
 
     def hc_pre(self, x: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
+        if (
+            x.device.type == "npu"
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and x.ndim == 3
+            and x.shape[0] > 0
+            and x.shape[1] == 4
+            and pre_mix.shape == (x.shape[0], 4)
+            and (in_acl_graph() or x.shape[0] >= _V41_HC_PRE_TRITON_EAGER_MIN_TOKENS)
+        ):
+            triton_hc = _get_v41_triton_hc_kernels()
+            if triton_hc is not None:
+                return triton_hc[1](x, pre_mix)
         y = torch.sum(pre_mix.unsqueeze(-1) * x.float(), dim=-2)
         return y.to(x.dtype)
 
