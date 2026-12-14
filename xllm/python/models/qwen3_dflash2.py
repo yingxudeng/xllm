@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,7 +25,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from xllm.python.layers import DFlash2GroupedConv
-from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
+from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader, StateDictLike
+from xllm.python.models.base import PyModelBase
 from xllm.python.models.qwen3 import Qwen3DecoderLayer
 from xllm.python.models.qwen3_dflash import (
     DFlashQwen3Config,
@@ -220,6 +222,30 @@ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
     model: DFlash2Qwen3Model
     config_cls = DFlash2Qwen3Config
     model_cls = DFlash2Qwen3Model
+
+    def __init__(self, config: dict[str, Any], parallel_config: dict[str, Any], device: torch.device) -> None:
+        super().__init__(config, parallel_config, device)
+        self._prefill_context_only = bool(config.get("enable_disagg_pd")) and config.get("instance_role") == "PREFILL"
+
+    def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:
+        super().load_weights(state_dicts)
+        if self._prefill_context_only:
+            # Prefill writes draft context with the fused K/V projections.
+            # Proposal layers, selector and vocabulary are used only on Decode.
+            self.model.layers.to_empty(device="meta")
+            self.model.candidate_selector.to_empty(device="meta")
+            self.model.embed_tokens = None
+            self.lm_head = None
+
+    def share_lm_head(self, target: PyModelBase) -> None:
+        if self._prefill_context_only:
+            return
+        super().share_lm_head(target)
+
+    def share_embed_tokens(self, target: PyModelBase) -> None:
+        if self._prefill_context_only:
+            return
+        super().share_embed_tokens(target)
 
     def dflash2_candidates(
         self,

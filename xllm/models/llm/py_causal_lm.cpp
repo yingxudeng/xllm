@@ -24,6 +24,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 
+#include "core/framework/config/disagg_pd_config.h"
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
@@ -241,6 +242,10 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   py::dict constructor_config = model_config.attr(/*key=*/"copy")();
   constructor_config["enable_dsa_multi_stream"] =
       context.enable_dsa_multi_stream();
+  constructor_config["enable_disagg_pd"] =
+      DisaggPDConfig::get_instance().enable_disagg_pd();
+  constructor_config["instance_role"] =
+      DisaggPDConfig::get_instance().instance_role();
   constructor_config["enable_eplb"] = eplb_config.enabled;
   constructor_config["enable_attn_dp_weight_sharding"] =
       context.enable_attn_dp_weight_sharding();
