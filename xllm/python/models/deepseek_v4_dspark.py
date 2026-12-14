@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
-from xllm.python import distributed
+from xllm.python import distributed, kernels
 from xllm.python.attention.csa_attention import scatter_by_slot
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.qlinear import QLinear
@@ -136,9 +136,32 @@ class DeepseekV4DSparkModel(DeepseekV4Model):
         cos, sin = expand_half_rope_cos_sin(cos_sin)
         projected = self.main_norm(self.main_proj(target_hidden))
         cache_slots = cache_slots.reshape(-1).to(device=projected.device, dtype=torch.long)
+        shared_quant: tuple[torch.Tensor, torch.Tensor] | None = None
+        if (
+            len(self.layers) > 1
+            and projected.device.type == "npu"
+            and getattr(kernels, "dynamic_quant", None) is not None
+            and all(
+                callable(getattr(cast("DeepseekV4DecoderLayer", layer).self_attn.kv_proj, "forward_quantized", None))
+                for layer in self.layers
+            )
+        ):
+            shared_quant = kernels.dynamic_quant(projected)
         for layer_id, (layer, swa_cache) in enumerate(zip(self.layers, swa_caches, strict=False)):
             attention = cast("DeepseekV4DecoderLayer", layer).self_attn
-            scatter_by_slot(swa_cache, cache_slots, attention.project_kv(projected, cos, sin))
+            if shared_quant is not None:
+                kv = attention.kv_a_layernorm(attention.kv_proj.forward_quantized(shared_quant[0], shared_quant[1]))
+                kv = kv.view(-1, 1, attention.head_dim)
+                kernels.npu_inplace_partial_rotary_mul(
+                    kv,
+                    cos,
+                    sin,
+                    attention.nope_head_dim,
+                    attention.rope_head_dim,
+                )
+            else:
+                kv = attention.project_kv(projected, cos, sin)
+            scatter_by_slot(swa_cache, cache_slots, kv)
             if layer_synchronizer is not None and not layer_synchronizer.record_event(layer_id):
                 return None
         return projected
