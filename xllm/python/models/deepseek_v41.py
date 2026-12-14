@@ -1194,7 +1194,33 @@ def dequant_fp4_group(weight_i8: torch.Tensor, scale_u8: torch.Tensor) -> torch.
     return (unpacked.flatten(-2) * scale).to(torch.bfloat16)
 
 
+_V41_TRITON_FP8_QDQ: Callable[[torch.Tensor], torch.Tensor] | None | bool = False
+
+
+def _get_v41_triton_fp8_qdq() -> Callable[[torch.Tensor], torch.Tensor] | None:
+    global _V41_TRITON_FP8_QDQ
+    if _V41_TRITON_FP8_QDQ is False:
+        import importlib.util
+
+        if importlib.util.find_spec("triton") is None:
+            _V41_TRITON_FP8_QDQ = None
+        else:
+            from xllm.python.kernels_npu.triton.fp8_qdq import fp8_act_qdq_triton
+
+            _V41_TRITON_FP8_QDQ = fp8_act_qdq_triton
+    return None if _V41_TRITON_FP8_QDQ is False else _V41_TRITON_FP8_QDQ
+
+
 def fp8_act_qdq(x: torch.Tensor) -> torch.Tensor:
+    if (
+        x.device.type == "npu"
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and x.numel() > 0
+        and x.size(-1) % 32 == 0
+    ):
+        triton_qdq = _get_v41_triton_fp8_qdq()
+        if triton_qdq is not None:
+            return triton_qdq(x)
     orig_dtype = x.dtype
     grouped = x.float().contiguous().unflatten(-1, (-1, 32))
     amax = grouped.abs().amax(dim=-1).clamp_min(_FP8_AMAX_FLOOR)
