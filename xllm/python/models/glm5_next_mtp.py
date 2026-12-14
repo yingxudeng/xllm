@@ -103,7 +103,9 @@ class Glm5NextMtpDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         position_ids: torch.Tensor,
         attention_mask: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        return_residual: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states, _ = self.self_attn(hidden_states, position_ids, attention_mask)
@@ -114,8 +116,9 @@ class Glm5NextMtpDecoderLayer(nn.Module):
 
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         hidden_states = self.mlp(hidden_states)
-        hidden_states = residual + hidden_states
-        return hidden_states
+        if return_residual:
+            return hidden_states, residual
+        return residual + hidden_states
 
 
 class Glm5NextMtpModel(nn.Module):
@@ -203,9 +206,22 @@ class Glm5NextMtpModel(nn.Module):
             dtype=torch.bool,
             device=hidden_states.device,
         )
-        hidden_states = self.layers[0](hidden_states, position_ids, attention_mask)
-        record_layer_event(0)
-        hidden_states = self.norm(hidden_states)
+        # Fuse the post-MLP residual add into the final RMSNorm for MTP decode/verify
+        # token counts (<= 512); larger prefill batches stay unfused to avoid extra
+        # residual-write bandwidth overhead.
+        if batch_size * seq_len <= 512:
+            hidden_states, residual = self.layers[0](
+                hidden_states,
+                position_ids,
+                attention_mask,
+                return_residual=True,
+            )
+            record_layer_event(0)
+            hidden_states, _ = self.norm(hidden_states, residual)
+        else:
+            hidden_states = self.layers[0](hidden_states, position_ids, attention_mask)
+            record_layer_event(0)
+            hidden_states = self.norm(hidden_states)
         return hidden_states.view(-1, self.cfg.hidden_size)
 
 
