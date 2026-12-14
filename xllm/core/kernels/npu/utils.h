@@ -27,6 +27,9 @@ limitations under the License.
 #include "core/util/tensor_helper.h"
 
 namespace xllm::kernel::npu {
+// Ascend A3 MC2 dispatch/combine maximum source tokens per EP rank.
+constexpr int64_t kA3Mc2MaxTokensPerRank = 512;
+
 struct type_info {
   static aclDataType get_acl_type(const torch::ScalarType& dtype);
 };

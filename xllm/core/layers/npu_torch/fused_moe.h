@@ -100,6 +100,15 @@ class FusedMoEImpl : public torch::nn::Module {
   }
 
   void load_state_dict(const StateDict& state_dict);
+  void prepare_decode_weights(int64_t mc2_capacity);
+  bool can_dispatch_prefill_cp_shard(const torch::Tensor& hidden_states,
+                                     const MoeExecutionInput& input_params);
+  template <typename InputParams>
+  bool can_dispatch_prefill_cp_shard(const torch::Tensor& hidden_states,
+                                     const InputParams& input_params) {
+    return can_dispatch_prefill_cp_shard(hidden_states,
+                                         MoeExecutionInput(input_params));
+  }
   void set_eplb_layer_id(int32_t layer_id);
   void prepare_expert_weight(const std::vector<int32_t>& expert_ids);
   void start_expert_weight_transfer();
@@ -261,6 +270,13 @@ class FusedMoEImpl : public torch::nn::Module {
       at::IntArrayRef hidden_states_shape,
       int64_t global_bs,
       const MoeExecutionInput& input_params);
+  int64_t decode_mc2_capacity(const MoeExecutionInput& input_params) const;
+  bool use_prefill_cp_dispatch(const MoeExecutionInput& input_params) const;
+  torch::Tensor forward_routed_experts_ep2(
+      const torch::Tensor& hidden_states,
+      const torch::Tensor& topk_weights,
+      const torch::Tensor& topk_ids,
+      const MoeExecutionInput& input_params);
   torch::Tensor forward_with_selected_experts_ep2(
       const torch::Tensor& hidden_states,
       const torch::Tensor& topk_weights,
@@ -303,6 +319,7 @@ class FusedMoEImpl : public torch::nn::Module {
   dsv4_eplb::EplbP2PBucketStats eplb_p2p_stats_last_heartbeat_;
   std::chrono::steady_clock::time_point eplb_p2p_heartbeat_last_ =
       std::chrono::steady_clock::now();
+  int64_t decode_mc2_capacity_ = 0;
   bool dispatch_ffn_combine_prepared_ = false;
   bool dispatch_gmm_combine_decode_prepared_ = false;
   torch::Tensor dispatch_ffn_w13_scale_;

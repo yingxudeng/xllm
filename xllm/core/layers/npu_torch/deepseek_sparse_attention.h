@@ -62,6 +62,7 @@ class DSAttentionImpl : public torch::nn::Module {
 
   void load_state_dict(const StateDict& state_dict);
   void verify_loaded_weights() const;
+  void prepare_decode_weights();
 
  private:
   int64_t num_heads_;
@@ -78,6 +79,7 @@ class DSAttentionImpl : public torch::nn::Module {
   double softmax_scale_;
   double eps_ = 1e-6;
   int64_t n_local_groups_;
+  int64_t tp_size_ = 1;
   int64_t tp_rank_ = 0;
   int64_t sliding_window_ = 0;
 

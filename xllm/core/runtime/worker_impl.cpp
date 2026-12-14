@@ -24,8 +24,13 @@ limitations under the License.
 
 #include <algorithm>
 
+#include "core/framework/config/eplb_config.h"
+#include "core/framework/config/kernel_config.h"
+#include "core/runtime/decode_graph_bucket.h"
+
 #if defined(USE_NPU)
 #include "acl/acl.h"
+#include "core/kernels/npu/utils.h"
 #include "torch_npu/csrc/core/NPUStorageImpl.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUFunctions.h"
@@ -739,6 +744,11 @@ std::optional<ForwardOutput> WorkerImpl::step_for_schedule_overlap(
 #if defined(USE_NPU)
 bool WorkerImpl::uses_npu_dp_ep_padding() const {
   const ParallelArgs& parallel_args = context_.get_parallel_args();
+  if (context_.get_optimization_config().deepseek_v4_decode_mc2_capacity > 0) {
+    // Native DeepSeek-V4 attention uses runtime token metadata instead of ATB
+    // DP/EP padding.
+    return false;
+  }
   return !parallel_args.mapping_data().empty() &&
          parallel_args.cp_size() <= 1 &&
          (parallel_args.dp_size() > 1 || parallel_args.ep_size() > 1);
@@ -1387,6 +1397,37 @@ bool WorkerImpl::init_model_impl(const std::string& model_weights_path,
   flash_comm1_options.mmrs_comm_mode = options_.mmrs_comm_mode();
   context.set_flash_comm1_options(flash_comm1_options);
   context.set_model_path(model_loader->model_weights_path());
+#if defined(USE_NPU)
+  {
+    const auto& kernel_config = KernelConfig::get_instance();
+    const auto& eplb_config = EPLBConfig::get_instance();
+    const bool eligible_role =
+        options_.instance_role() == InstanceRole::DECODE ||
+        options_.instance_role() == InstanceRole::DEFAULT;
+    if (eligible_role &&
+        !ModelConfig::is_python_model_impl(options_.model_impl()) &&
+        is_deepseek_v4_family(args.model_type()) &&
+        args.model_type() != "deepseek_v41" && parallel_args_.dp_size() > 1 &&
+        parallel_args_.ep_size() > 1 && parallel_args_.tp_size() == 1 &&
+        parallel_args_.cp_size() == 1 &&
+        kernel_config.enable_fused_mc2() == 0 &&
+        eplb_config.expert_parallel_degree() == 2 &&
+        !eplb_config.enable_eplb() && Platform::is_ascend_a3()) {
+      const int64_t query_width =
+          static_cast<int64_t>(options_.num_speculative_tokens()) + 1;
+      const int64_t max_batch_rows =
+          std::min<int64_t>(options_.max_tokens_per_batch(),
+                            options_.max_seqs_per_batch() * query_width);
+      const int64_t rows = runtime::get_decode_graph_token_bucket(
+          max_batch_rows,
+          !options_.enable_graph() ||
+              options_.enable_graph_mode_decode_no_padding());
+      if (rows > 0 && rows <= kernel::npu::kA3Mc2MaxTokensPerRank) {
+        context.set_deepseek_v4_decode_mc2_capacity(rows);
+      }
+    }
+  }
+#endif
   context_ = std::move(context);
   parallel_args_ = context_.get_parallel_args();
   dtype_ = context_.get_tensor_options().dtype().toScalarType();

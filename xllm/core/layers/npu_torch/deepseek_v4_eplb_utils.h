@@ -66,6 +66,18 @@ inline bool should_reserve_staging_buffers(bool enable_eplb,
   return enable_eplb && !model_type.ends_with("_mtp");
 }
 
+inline int64_t prefill_cp_padded_rows(int64_t max_batch_rows,
+                                      int64_t max_num_sequences,
+                                      int64_t cp_size) {
+  // Sum of ceil(q_len / CP) is bounded by ceil(total / CP) + seqs - 1.
+  // If the last CP rank has no rows, each sequence has fewer than
+  // CP * (CP - 1) rows and the model uses the unsharded fallback.
+  const int64_t shard_bound =
+      (max_batch_rows + cp_size - 1) / cp_size + max_num_sequences - 1;
+  const int64_t unsharded_bound = cp_size * (cp_size - 1) * max_num_sequences;
+  return std::min(max_batch_rows, std::max(shard_bound, unsharded_bound));
+}
+
 inline int64_t dispatch_ffn_max_output_size(int64_t local_tokens,
                                             int64_t topk,
                                             int64_t ep_world_size) {

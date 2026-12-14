@@ -71,6 +71,7 @@ void ModelContext::derive_optimization_config() {
   optimization_config_.enable_fused_mla_kernel = false;
   optimization_config_.enable_fused_indexer_qk = false;
   optimization_config_.enable_spec_token_broadcast = false;
+  optimization_config_.deepseek_v4_decode_mc2_capacity = 0;
 
   // determine whether to enable fused kernel based on backend
   if (Platform::is_npu()) {

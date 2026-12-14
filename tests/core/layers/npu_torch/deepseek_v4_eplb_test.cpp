@@ -772,5 +772,17 @@ TEST(DeepseekV4EplbTest, P2PBucketStatsTreatEveryRemoteRankAsHccs) {
   EXPECT_EQ(stats.hccs, 4);
 }
 
+TEST(DeepseekV4EplbTest, PrefillCpPaddedRowsBoundsShardedAndFallbackBatches) {
+  EXPECT_EQ(dsv4_eplb::prefill_cp_padded_rows(
+                /*max_batch_rows=*/256, /*max_num_sequences=*/4, /*cp_size=*/2),
+            131);
+  EXPECT_EQ(dsv4_eplb::prefill_cp_padded_rows(
+                /*max_batch_rows=*/3, /*max_num_sequences=*/1, /*cp_size=*/4),
+            3);
+  EXPECT_EQ(dsv4_eplb::prefill_cp_padded_rows(
+                /*max_batch_rows=*/100, /*max_num_sequences=*/2, /*cp_size=*/4),
+            26);
+}
+
 }  // namespace layer
 }  // namespace xllm

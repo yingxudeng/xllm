@@ -534,6 +534,8 @@ class DeepseekV4ModelImpl
       : LlmModelImplBase<layer::DeepseekV4DecoderLayer>(
             context.get_model_args()),
         parallel_args_(context.get_parallel_args()),
+        decode_mc2_capacity_(
+            context.get_optimization_config().deepseek_v4_decode_mc2_capacity),
         flash_comm1_options_(context.get_flash_comm1_options()),
         capture_pre_hc_head_(!context.is_draft_engine() &&
                              context.num_speculative_tokens() > 0),
@@ -647,6 +649,14 @@ class DeepseekV4ModelImpl
   void verify_loaded_weights() const {
     for (const auto& layer : layers_) {
       layer->verify_loaded_weights();
+    }
+  }
+
+  void prepare_decode_weights() {
+    if (decode_mc2_capacity_ > 0) {
+      for (auto& layer : layers_) {
+        layer->prepare_decode_weights(decode_mc2_capacity_);
+      }
     }
   }
 
@@ -882,6 +892,14 @@ class DeepseekV4ModelImpl
           modified_input_params.attention.host.q_seq_lens,
           modified_input_params.attention.host.kv_seq_lens,
           dsa.input_positions);
+      // Native DSV4 kernels require non-empty local query tensors. Keep this
+      // decision identical across the CP group and retain global metadata if
+      // any rank would have no rows.
+      if (std::any_of(cp_ctx.tokens_per_rank.begin(),
+                      cp_ctx.tokens_per_rank.end(),
+                      [](int32_t rows) { return rows == 0; })) {
+        cp_ctx = {};
+      }
       if (cp_ctx.enabled()) {
         // Save the global-position RoPE per ratio before the query side is
         // rebuilt against local rows. The layer loop below picks the KV table
@@ -1384,6 +1402,7 @@ class DeepseekV4ModelImpl
   torch::Device device_{torch::kCPU};
 
   ParallelArgs parallel_args_;
+  const int64_t decode_mc2_capacity_;
   FlashComm1Options flash_comm1_options_;
 
   const bool capture_pre_hc_head_;
@@ -1415,6 +1434,7 @@ class DeepseekV4ForCausalLMImpl
     LlmForCausalLMImplBase<DeepseekV4Model>::load_model(std::move(loader),
                                                         std::move(prefix));
     model_->verify_loaded_weights();
+    model_->prepare_decode_weights();
   }
 
   bool requires_graph_forward_metadata() {

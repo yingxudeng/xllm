@@ -50,6 +50,10 @@ struct OptimizationConfig {
   // per-rank RNG divergence in the draft decoder's TP all-reduce.
   bool enable_spec_token_broadcast = false;
 
+  // Explicit per-rank MC2 token capacity for native DeepSeek-V4 decode on
+  // Ascend A3 (0 disables explicit INT8 MC2 / shared-expert stream overlap).
+  int64_t deepseek_v4_decode_mc2_capacity = 0;
+
   // we can detailize this part later. for example:
   // PROPERTY(bool, enable_fused_mlp_kernel) = false;
 };
@@ -81,6 +85,10 @@ class ModelContext {
 
   const OptimizationConfig& get_optimization_config() const {
     return optimization_config_;
+  }
+
+  void set_deepseek_v4_decode_mc2_capacity(int64_t capacity) {
+    optimization_config_.deepseek_v4_decode_mc2_capacity = capacity;
   }
 
   const FlashComm1Options& get_flash_comm1_options() const {

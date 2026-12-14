@@ -35,9 +35,14 @@ limitations under the License.
 #else
 #include <torch_npu/csrc/aten/NPUNativeFunctions.h>
 #endif
+#include <torch_npu/csrc/core/npu/NPUCachingAllocator.h>
+#include <torch_npu/csrc/core/npu/NPUEvent.h>
 #include <torch_npu/csrc/core/npu/NPUFormat.h>
+#include <torch_npu/csrc/core/npu/NPUStream.h>
 
 #include "core/framework/model/model_type.h"
+#include "core/kernels/npu/utils.h"
+#include "core/platform/platform.h"
 #include "framework/config/eplb_config.h"
 #include "framework/config/kernel_config.h"
 #include "framework/config/scheduler_config.h"
@@ -2595,7 +2600,84 @@ const std::string& FusedMoEImpl::get_moe_ep_process_group_name() {
   return moe_ep_process_group_name_;
 }
 
-torch::Tensor FusedMoEImpl::forward_with_selected_experts_ep2(
+bool FusedMoEImpl::use_prefill_cp_dispatch(
+    const MoeExecutionInput& input_params) const {
+  const auto& dp_is_decode = input_params.parallel.dp_is_decode;
+  const auto& dp_seqs = input_params.parallel.dp_global_sequence_nums;
+  const bool dp_prefill_only =
+      input_params.meta.batch_forward_type.no_decode() &&
+      std::all_of(dp_is_decode.begin(), dp_is_decode.end(), [](int32_t flag) {
+        return flag == 0;
+      });
+  const int32_t max_seqs =
+      dp_seqs.empty() ? 0 : *std::max_element(dp_seqs.begin(), dp_seqs.end());
+  return is_deepseek_v4_ && !enable_eplb_ && parallel_args_.cp_size() > 1 &&
+         parallel_args_.tp_size() == 1 && fused_mc2_mode() == 1 &&
+         dp_prefill_only && max_seqs > 0 &&
+         input_params.parallel.raw_dp_global_token_nums.size() ==
+             static_cast<size_t>(parallel_args_.dp_size()) &&
+         Platform::is_ascend_a3();
+}
+
+bool FusedMoEImpl::can_dispatch_prefill_cp_shard(
+    const torch::Tensor& hidden_states,
+    const MoeExecutionInput& input_params) {
+  return use_prefill_cp_dispatch(input_params) &&
+         can_use_ep2_dispatch_combine(input_params, hidden_states) &&
+         prepare_dispatch_ffn_combine_inputs();
+}
+
+int64_t FusedMoEImpl::decode_mc2_capacity(
+    const MoeExecutionInput& input_params) const {
+  const auto& dp_tokens = input_params.parallel.dp_global_token_nums;
+  if (decode_mc2_capacity_ <= 0 ||
+      !input_params.meta.batch_forward_type.is_decode() || dp_tokens.empty()) {
+    return 0;
+  }
+  const int64_t rows =
+      std::max<int64_t>(decode_mc2_capacity_,
+                        *std::max_element(dp_tokens.begin(), dp_tokens.end()));
+  return rows <= kernel::npu::kA3Mc2MaxTokensPerRank ? rows : 0;
+}
+
+void FusedMoEImpl::prepare_decode_weights(int64_t mc2_capacity) {
+  if (!is_deepseek_v4_ || !enable_ep2_dispatch_combine_ || enable_eplb_ ||
+      !is_w8a8_dynamic_quant(resolved_moe_quant_method_) || !w13_is_loaded_ ||
+      !w2_is_loaded_ || !kernel::has_moe_distribute_dispatch_combine_v2()) {
+    return;
+  }
+  decode_mc2_capacity_ = mc2_capacity;
+  if (!w13_group_gemm_layout_prepared_ || !w2_group_gemm_layout_prepared_) {
+    // Keep checkpoint layout until the last shard has finished loading.
+    // Format conversion and allocator reclamation run before graph warmup.
+    ensure_group_gemm_weight_layout(w13_,
+                                    w13_group_gemm_layout_prepared_,
+                                    hidden_size_,
+                                    local_intermediate_size_ * 2,
+                                    "w13");
+    ensure_group_gemm_weight_layout(w2_,
+                                    w2_group_gemm_layout_prepared_,
+                                    local_intermediate_size_,
+                                    hidden_size_,
+                                    "w2");
+    // Only materialize contiguous copies when FRACTAL_NZ is actually allowed;
+    // otherwise grouped_matmul is faster on the transposed ND view directly.
+    const auto nz_probe =
+        w13_.device().is_cpu()
+            ? torch::Tensor()
+            : npu_format_cast(torch::empty({16, 16}, w13_.options()),
+                              ACL_FORMAT_FRACTAL_NZ);
+    if (nz_probe.defined() &&
+        get_tensor_npu_format(nz_probe) == ACL_FORMAT_FRACTAL_NZ) {
+      ensure_contiguous_for_fused_mc2(w13_);
+      ensure_contiguous_for_fused_mc2(w2_);
+      maybe_trans_nz(w13_);
+      maybe_trans_nz(w2_);
+    }
+  }
+}
+
+torch::Tensor FusedMoEImpl::forward_routed_experts_ep2(
     const torch::Tensor& hidden_states,
     const torch::Tensor& topk_weights,
     const torch::Tensor& topk_ids,
@@ -2644,7 +2726,53 @@ torch::Tensor FusedMoEImpl::forward_with_selected_experts_ep2(
     global_bs = 0;
   }
 
+  const int64_t mc2_capacity = decode_mc2_capacity(input_params);
+  const bool use_explicit_mc2_capacity = mc2_capacity > 0;
+  if (use_explicit_mc2_capacity) {
+    CHECK_LE(input_2d.size(0), mc2_capacity);
+    // Explicit MC2 uses the shared per-rank buffer capacity times EP size.
+    global_bs = mc2_capacity * ep_world_size;
+  }
+
   if (dispatch_ffn_combine_prepared_) {
+    const auto& dp_tokens = input_params.parallel.raw_dp_global_token_nums;
+    if (use_prefill_cp_dispatch(input_params)) {
+      const int64_t real_rows = input_2d.size(0);
+      const int64_t cp_size = parallel_args_.cp_size();
+      const int64_t max_batch_rows = std::max<int64_t>(
+          *std::max_element(dp_tokens.begin(), dp_tokens.end()), 1);
+      const auto& dp_seqs = input_params.parallel.dp_global_sequence_nums;
+      const int64_t max_num_sequences =
+          *std::max_element(dp_seqs.begin(), dp_seqs.end());
+      const int64_t padded_rows = dsv4_eplb::prefill_cp_padded_rows(
+          max_batch_rows, max_num_sequences, cp_size);
+      CHECK_LE(real_rows, padded_rows);
+      const int32_t dp_rank =
+          parallel_args_.dp_local_process_group_ == nullptr
+              ? 0
+              : parallel_args_.dp_local_process_group_->rank();
+      CHECK_GE(dp_rank, 0);
+      CHECK_LT(static_cast<size_t>(dp_rank), dp_tokens.size());
+      const int64_t active_rows = dp_tokens[dp_rank] > 0 ? real_rows : 0;
+      const int64_t padding = padded_rows - real_rows;
+      if (padding > 0) {
+        input_2d = torch::constant_pad_nd(input_2d, {0, 0, 0, padding}, 0);
+        ids_2d = torch::constant_pad_nd(ids_2d, {0, 0, 0, padding}, 0);
+        weights_2d = torch::constant_pad_nd(weights_2d, {0, 0, 0, padding}, 0);
+      }
+      active_token_mask =
+          torch::arange(padded_rows, ids_2d.options()).lt(active_rows);
+      auto output = forward_with_dispatch_ffn_combine(input_2d,
+                                                      weights_2d,
+                                                      ids_2d,
+                                                      active_token_mask,
+                                                      input_2d.sizes(),
+                                                      input_params);
+      if (active_rows == 0) {
+        return torch::zeros_like(hidden_states);
+      }
+      return output.slice(0, 0, real_rows).reshape(hidden_states_shape);
+    }
     return forward_with_dispatch_ffn_combine(input_2d,
                                              weights_2d,
                                              ids_2d,
@@ -2664,18 +2792,26 @@ torch::Tensor FusedMoEImpl::forward_with_selected_experts_ep2(
   xllm::kernel::MoeDistributeDispatchV2Params dispatch_params;
   dispatch_params.x = input_2d;
   dispatch_params.expert_ids = ids_2d;
-  dispatch_params.expert_scales = weights_2d;
+  if (!use_explicit_mc2_capacity) {
+    dispatch_params.expert_scales = weights_2d;
+  }
   dispatch_params.x_active_mask = active_token_mask;
   dispatch_params.group_ep = get_moe_ep_process_group_name();
   dispatch_params.ep_world_size = ep_world_size;
   dispatch_params.ep_rank_id = ep_rank_id;
   dispatch_params.moe_expert_num = global_physical_experts_num();
-  dispatch_params.tp_world_size = 0;
+  dispatch_params.tp_world_size = use_explicit_mc2_capacity ? 1 : 0;
+  if (use_explicit_mc2_capacity) {
+    dispatch_params.group_tp = dispatch_params.group_ep;
+  }
   dispatch_params.tp_rank_id = 0;
   dispatch_params.expert_shard_type = 0;
   dispatch_params.shared_expert_num = 1;
   dispatch_params.shared_expert_rank_num = 0;
-  dispatch_params.quant_mode = 0;
+  dispatch_params.quant_mode =
+      use_explicit_mc2_capacity
+          ? kernel::MoeDistributeDispatchV2Params::kPerTokenInt8QuantMode
+          : kernel::MoeDistributeDispatchV2Params::kNoQuantMode;
   dispatch_params.global_bs = global_bs;
   dispatch_params.expert_token_nums_type = 1;
 
@@ -2687,7 +2823,6 @@ torch::Tensor FusedMoEImpl::forward_with_selected_experts_ep2(
         tp_send_counts,
         expand_scales] =
       xllm::kernel::moe_distribute_dispatch_v2(dispatch_params);
-  (void)dynamic_scale;
   record_eplb_dispatch_expert_load(group_list, input_params);
 
   torch::Tensor gemm1_out;
@@ -2699,14 +2834,19 @@ torch::Tensor FusedMoEImpl::forward_with_selected_experts_ep2(
     CHECK(w2_scale_is_loaded_ && w2_scale_.defined())
         << "w2_scale is required for W8A8 EP2 dispatch/combine.";
 
-    xllm::kernel::NpuQuantizeParams quant_params;
-    quant_params.input = expand_hidden_states;
     torch::Tensor quantized_expand_hidden_states;
     std::optional<torch::Tensor> pertoken_scale;
-    std::tie(quantized_expand_hidden_states, pertoken_scale) =
-        xllm::kernel::dynamic_quant(quant_params);
+    if (use_explicit_mc2_capacity) {
+      quantized_expand_hidden_states = expand_hidden_states;
+      pertoken_scale = dynamic_scale;
+    } else {
+      xllm::kernel::NpuQuantizeParams quant_params;
+      quant_params.input = expand_hidden_states;
+      std::tie(quantized_expand_hidden_states, pertoken_scale) =
+          xllm::kernel::dynamic_quant(quant_params);
+    }
     CHECK(pertoken_scale.has_value() && pertoken_scale->defined())
-        << "dynamic_quant must return per-token scale for W8A8 EP2 MoE.";
+        << "W8A8 EP2 MoE requires a per-token activation scale.";
 
     ensure_group_gemm_weight_layout(w13_,
                                     w13_group_gemm_layout_prepared_,
@@ -2813,7 +2953,8 @@ torch::Tensor FusedMoEImpl::forward_with_selected_experts_ep2(
   combine_params.ep_world_size = ep_world_size;
   combine_params.ep_rank_id = ep_rank_id;
   combine_params.moe_expert_num = global_physical_experts_num();
-  combine_params.tp_world_size = 0;
+  combine_params.tp_world_size = dispatch_params.tp_world_size;
+  combine_params.group_tp = dispatch_params.group_tp;
   combine_params.tp_rank_id = 0;
   combine_params.expert_shard_type = 0;
   combine_params.shared_expert_num = 1;
@@ -2823,6 +2964,68 @@ torch::Tensor FusedMoEImpl::forward_with_selected_experts_ep2(
       xllm::kernel::moe_distribute_combine_v2(combine_params);
 
   return final_hidden_states_2d.reshape(hidden_states_shape);
+}
+
+torch::Tensor FusedMoEImpl::forward_with_selected_experts_ep2(
+    const torch::Tensor& input,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& topk_ids,
+    const MoeExecutionInput& input_params) {
+  auto forward_shared = [&]() {
+    auto output = shared_experts_(input);
+    if (should_apply_shared_expert_gate(shared_expert_gate_,
+                                        is_deepseek_v4_,
+                                        shared_expert_gate_is_loaded_)) {
+      output = torch::sigmoid(shared_expert_gate_->forward(input)) * output;
+    }
+    return output;
+  };
+  auto forward_routed = [&]() {
+    return forward_routed_experts_ep2(
+        input, topk_weights, topk_ids, input_params);
+  };
+  const bool overlap_shared =
+      n_shared_experts_ > 0 && decode_mc2_capacity(input_params) > 0;
+  if (overlap_shared) {
+    const auto device_index = input.get_device();
+    const auto routed_stream = c10_npu::getCurrentNPUStream(device_index);
+    // Both projections are rank-local at TP1. Join the auxiliary stream
+    // before adding its result, without delaying the EP dispatch on it.
+    static thread_local std::optional<c10_npu::NPUStream> shared_stream_cache;
+    if (!shared_stream_cache ||
+        shared_stream_cache->device_index() != device_index) {
+      shared_stream_cache = c10_npu::getStreamFromPool(
+          /*isHighPriority=*/false, device_index);
+    }
+    const auto shared_stream = *shared_stream_cache;
+    c10_npu::NPUEvent input_ready;
+    input_ready.record(routed_stream);
+    input_ready.block(shared_stream);
+    c10_npu::NPUEvent shared_ready;
+    torch::Tensor shared_output;
+    {
+      c10_npu::NPUStreamGuard stream_guard(shared_stream);
+      c10_npu::NPUCachingAllocator::recordStream(input.storage().data_ptr(),
+                                                 shared_stream);
+      shared_output = forward_shared();
+      CHECK(shared_output.defined()) << "Shared expert returned no tensor.";
+      shared_ready.record(shared_stream);
+    }
+    auto output = forward_routed();
+    shared_ready.block(routed_stream);
+    c10_npu::NPUCachingAllocator::recordStream(
+        shared_output.storage().data_ptr(), routed_stream);
+    return output + shared_output;
+  }
+  torch::Tensor shared_output;
+  if (n_shared_experts_ > 0) {
+    shared_output = forward_shared();
+  }
+  auto output = forward_routed();
+  if (shared_output.defined()) {
+    output = output + shared_output;
+  }
+  return output;
 }
 
 torch::Tensor FusedMoEImpl::forward_with_selected_experts(
@@ -2838,25 +3041,8 @@ torch::Tensor FusedMoEImpl::forward_with_selected_experts(
   const bool use_ep2_dispatch_combine =
       can_use_ep2_dispatch_combine(input_params, input);
   if (use_ep2_dispatch_combine) {
-    std::optional<torch::Tensor> shared_output = std::nullopt;
-    if (n_shared_experts_ > 0) {
-      shared_output = shared_experts_(input);
-      if (should_apply_shared_expert_gate(shared_expert_gate_,
-                                          is_deepseek_v4_,
-                                          shared_expert_gate_is_loaded_)) {
-        auto gate = torch::sigmoid(shared_expert_gate_->forward(input));
-        if (shared_output.has_value()) {
-          torch::Tensor res = gate * shared_output.value();
-          shared_output = res;
-        }
-      }
-    }
-    auto output = forward_with_selected_experts_ep2(
+    return forward_with_selected_experts_ep2(
         input, selected_topk_weights, selected_topk_ids, input_params);
-    if (shared_output.has_value()) {
-      output = output + shared_output.value();
-    }
-    return output;
   }
 
   bool need_slice = false;
