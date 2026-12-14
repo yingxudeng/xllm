@@ -589,6 +589,25 @@ class EngramEmbedding(nn.Module):
             # the padding is never owned and is zeroed below) to keep the
             # gathered blocks shape-uniform.
             local_cols = F.pad(local_cols, (0, self.part_n_hash_cols - local_cols.size(1)))
+        if self.storage != ENGRAM_STORAGE_INT8 and local_cols.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.engram_fp8_lookup import (
+                    supports_triton_engram_fp8_lookup,
+                    triton_engram_fp8_lookup,
+                )
+            except Exception:
+                supports_triton_engram_fp8_lookup = None
+                triton_engram_fp8_lookup = None
+            if supports_triton_engram_fp8_lookup is not None and supports_triton_engram_fp8_lookup(
+                local_cols, self.weight, self.weight_scale, self.quant_block
+            ):
+                return triton_engram_fp8_lookup(
+                    local_cols,
+                    self.weight,
+                    self.weight_scale,
+                    self.vocab_start,
+                    self.vocab_end,
+                )
         owned = (local_cols >= self.vocab_start) & (local_cols < self.vocab_end)
         local = (local_cols - self.vocab_start).clamp(0, self.part_num_embeddings - 1)
         flat = local.reshape(-1).to(torch.int64)
