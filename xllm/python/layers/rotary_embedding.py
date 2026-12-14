@@ -115,6 +115,21 @@ def gather_half_rope_cos_sin(cos_sin_cache: torch.Tensor, positions: torch.Tenso
     return cos_sin[..., :half], cos_sin[..., half:]
 
 
+def _load_triton_rotary_half():
+    try:
+        from xllm.python.kernels_npu.triton.rotary_half import (
+            supports_triton_rotary_half,
+            triton_apply_rotary_half,
+        )
+    except Exception:
+        return None
+    return supports_triton_rotary_half, triton_apply_rotary_half
+
+
+_TRITON_ROTARY_HALF = None
+_TRITON_ROTARY_HALF_CHECKED = False
+
+
 def apply_rotary_half(x: torch.Tensor, half_cos: torch.Tensor, half_sin: torch.Tensor) -> torch.Tensor:
     """NEOX rotate-half RoPE from half-width cos/sin rows.
 
@@ -122,6 +137,15 @@ def apply_rotary_half(x: torch.Tensor, half_cos: torch.Tensor, half_sin: torch.T
     [num_tokens, head_dim // 2] (as returned by :func:`gather_half_rope_cos_sin`),
     broadcast over heads.
     """
+    global _TRITON_ROTARY_HALF, _TRITON_ROTARY_HALF_CHECKED
+    if x.device.type == "npu":
+        if not _TRITON_ROTARY_HALF_CHECKED:
+            _TRITON_ROTARY_HALF = _load_triton_rotary_half()
+            _TRITON_ROTARY_HALF_CHECKED = True
+        if _TRITON_ROTARY_HALF is not None:
+            supports_fn, kernel_fn = _TRITON_ROTARY_HALF
+            if supports_fn(x, half_cos, half_sin):
+                return kernel_fn(x, half_cos, half_sin)
     cos = half_cos.unsqueeze(1)
     sin = half_sin.unsqueeze(1)
     half = half_cos.size(-1)
