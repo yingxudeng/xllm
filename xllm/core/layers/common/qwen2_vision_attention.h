@@ -49,9 +49,7 @@ class Qwen2VisionAttentionImpl final : public torch::nn::Module {
 
   int64_t hidden_size_per_attention_head_;
   int64_t num_attention_heads_per_partition_;
-  float scale_;
-
-  ProcessGroup* tp_group_;
+  double scale_;
 
   QKVParallelLinear qkv_proj_{nullptr};
   RowParallelLinear proj_{nullptr};

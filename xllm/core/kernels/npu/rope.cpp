@@ -26,6 +26,23 @@ void apply_vision_rotary(torch::Tensor& query,
                          const torch::Tensor& sin,
                          const torch::Tensor& seq_lens,
                          std::vector<int32_t>& seq_lens_host) {
+  const int64_t head_dim = query.size(-1);
+  if (query.dim() == 3 && key.dim() == 3 && query.sizes() == key.sizes() &&
+      head_dim > 0 && head_dim % 2 == 0 && cos.size(-1) == head_dim &&
+      sin.size(-1) == head_dim && cos.numel() == query.size(0) * head_dim &&
+      sin.numel() == query.size(0) * head_dim) {
+    // RotaryMul handles all even vision head widths (e.g. Qwen2/2.5-VL D=80,
+    // Qwen3-VL D=72) directly without ATB RopeOperation graph setup overhead.
+    const int64_t num_tokens = query.size(0);
+    auto qk = torch::stack({query, key}, /*dim=*/0);
+    auto rotated = at_npu::native::custom_ops::npu_rotary_mul(
+        qk,
+        cos.reshape({1, num_tokens, 1, head_dim}),
+        sin.reshape({1, num_tokens, 1, head_dim}));
+    query = rotated.select(/*dim=*/0, /*index=*/0);
+    key = rotated.select(/*dim=*/0, /*index=*/1);
+    return;
+  }
   atb::infer::RopeParam rope_param;
   rope_param.rotaryCoeff = 2;
   auto& rope_cache = atb::OpParamCache<atb::infer::RopeParam>::getInstance();

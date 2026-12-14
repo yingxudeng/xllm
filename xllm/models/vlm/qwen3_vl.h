@@ -186,6 +186,31 @@ class Qwen3_VisionPatchMergerImpl : public torch::nn::Module {
       return;
     }
 
+    is_dense_parallel_ = parallel_args.tp_group_ != nullptr &&
+                         parallel_args.tp_group_->world_size() > 1;
+    if (is_dense_parallel_) {
+      dense_fc1_ =
+          register_module("linear_fc1",
+                          layer::ColumnParallelLinear(hidden_size_,
+                                                      hidden_size_,
+                                                      /*bias=*/true,
+                                                      /*gather_output=*/false,
+                                                      QuantArgs(),
+                                                      parallel_args.tp_group_,
+                                                      options));
+      dense_fc2_ = register_module(
+          "linear_fc2",
+          layer::RowParallelLinear(hidden_size_,
+                                   d_model,
+                                   /*bias=*/true,
+                                   /*input_is_parallelized=*/true,
+                                   /*enable_result_reduction=*/true,
+                                   QuantArgs(),
+                                   parallel_args.tp_group_,
+                                   options));
+      return;
+    }
+
     auto fc1 = torch::nn::Linear(
         torch::nn::LinearOptions(hidden_size_, hidden_size_).bias(true));
     fc1->weight.set_data(fc1->weight.to(options));
@@ -206,6 +231,10 @@ class Qwen3_VisionPatchMergerImpl : public torch::nn::Module {
       x = norm_(x).view({-1, hidden_size_});
     if (is_smoothquant_) {
       return quant_fc2_->forward(quant_fc1_->forward(x));
+    }
+    if (is_dense_parallel_) {
+      return dense_fc2_->forward(
+          torch::nn::functional::gelu(dense_fc1_->forward(x)));
     }
     return mlp_->forward(x);
   }
@@ -233,6 +262,15 @@ class Qwen3_VisionPatchMergerImpl : public torch::nn::Module {
           state_dict.get_dict_with_prefix("linear_fc1."));
       quant_fc2_->load_state_dict(
           state_dict.get_dict_with_prefix("linear_fc2."));
+      return;
+    }
+    if (is_dense_parallel_) {
+      const auto fc1_dict = state_dict.get_dict_with_prefix("linear_fc1.");
+      dense_fc1_->load_state_dict(fc1_dict);
+      is_fc1_bias_loaded = fc1_dict.get_tensor("bias").defined();
+      const auto fc2_dict = state_dict.get_dict_with_prefix("linear_fc2.");
+      dense_fc2_->load_state_dict(fc2_dict);
+      is_fc2_bias_loaded = fc2_dict.get_tensor("bias").defined();
       return;
     }
 
@@ -281,6 +319,21 @@ class Qwen3_VisionPatchMergerImpl : public torch::nn::Module {
           << "bias is not loaded for " << prefix + "norm" + ".bias";
       return;
     }
+    if (is_dense_parallel_) {
+      CHECK(dense_fc1_->is_weight_loaded())
+          << "weight is not loaded for " << prefix + "linear_fc1";
+      CHECK(dense_fc2_->is_weight_loaded())
+          << "weight is not loaded for " << prefix + "linear_fc2";
+      CHECK(is_fc1_bias_loaded)
+          << "bias is not loaded for " << prefix + "linear_fc1.bias";
+      CHECK(is_fc2_bias_loaded)
+          << "bias is not loaded for " << prefix + "linear_fc2.bias";
+      CHECK(is_norm_weight_loaded)
+          << "weight is not loaded for " << prefix + "norm.weight";
+      CHECK(is_norm_bias_loaded)
+          << "bias is not loaded for " << prefix + "norm.bias";
+      return;
+    }
     CHECK(is_fc1_weight_loaded)
         << "weight is not loaded for " << prefix + "linear_fc1" + ".weight";
     CHECK(is_fc1_bias_loaded)
@@ -302,6 +355,8 @@ class Qwen3_VisionPatchMergerImpl : public torch::nn::Module {
   torch::nn::Sequential mlp_{nullptr};
   layer::ColumnParallelLinear quant_fc1_{nullptr};
   layer::RowParallelLinear quant_fc2_{nullptr};
+  layer::ColumnParallelLinear dense_fc1_{nullptr};
+  layer::RowParallelLinear dense_fc2_{nullptr};
   std::tuple<torch::nn::Linear, torch::nn::GELU, torch::nn::Linear> layers_ = {
       nullptr,
       nullptr,
@@ -313,6 +368,7 @@ class Qwen3_VisionPatchMergerImpl : public torch::nn::Module {
   bool is_norm_weight_loaded = false;
   bool is_norm_bias_loaded = false;
   bool is_smoothquant_ = false;
+  bool is_dense_parallel_ = false;
 };
 TORCH_MODULE(Qwen3_VisionPatchMerger);
 
@@ -426,14 +482,16 @@ class Qwen3_VisionTransformerImpl : public torch::nn::Module {
       int64_t h = grid_cpu[idx][1].item<int64_t>();
       int64_t w = grid_cpu[idx][2].item<int64_t>();
 
-      auto h_idxs =
-          torch::linspace(
-              0, static_cast<float>(num_grid_per_side_ - 1), h, torch::kFloat32)
-              .to(device);
-      auto w_idxs =
-          torch::linspace(
-              0, static_cast<float>(num_grid_per_side_ - 1), w, torch::kFloat32)
-              .to(device);
+      auto h_idxs = torch::linspace(
+          0,
+          static_cast<float>(num_grid_per_side_ - 1),
+          h,
+          torch::TensorOptions().dtype(torch::kFloat32).device(device));
+      auto w_idxs = torch::linspace(
+          0,
+          static_cast<float>(num_grid_per_side_ - 1),
+          w,
+          torch::TensorOptions().dtype(torch::kFloat32).device(device));
 
       auto h_floor = h_idxs.to(torch::kLong);
       auto w_floor = w_idxs.to(torch::kLong);

@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <algorithm>
 
-#include "framework/parallel_state/parallel_state.h"
 #if defined(USE_NPU)
 #include "kernels/npu/npu_ops_api.h"
 #endif
@@ -40,10 +39,10 @@ Qwen2VisionAttentionImpl::Qwen2VisionAttentionImpl(
   const int64_t tp_size = parallel_args.tp_group_->world_size();
   CHECK(num_heads % tp_size == 0);
 
-  tp_group_ = parallel_args.tp_group_;
   hidden_size_per_attention_head_ = args.mm_head_dim();
   num_attention_heads_per_partition_ = num_heads / tp_size;
-  scale_ = 1.0 / std::sqrt(static_cast<float>(hidden_size_per_attention_head_));
+  scale_ =
+      1.0 / std::sqrt(static_cast<double>(hidden_size_per_attention_head_));
 
   qkv_proj_ =
       register_module("qkv_proj",
@@ -72,24 +71,15 @@ Qwen2VisionAttentionImpl::Qwen2VisionAttentionImpl(
 std::vector<torch::Tensor> Qwen2VisionAttentionImpl::split_qkv(
     const torch::Tensor& qkv) {
   // [s, b, 3 * head * head_dim]
-  auto sizes = qkv.sizes();
-  int64_t seq_len = qkv.size(0);
-  int64_t bs = qkv.sizes() == 3 ? qkv.size(1) : 1;
-  torch::Tensor qkv_gathered =
-      xllm::parallel_state::all_gather_interleaved(qkv, tp_group_);
-
-  // [s, b, 3 * head * head_dim] -> 3 * [s, b, head * head_dim]
-  auto qkv_chunks = qkv_gathered.chunk(3, /*dim=*/-1);
+  const int64_t seq_len = qkv.size(0);
+  const int64_t bs = qkv.dim() == 3 ? qkv.size(1) : 1;
+  // QKVParallelLinear already holds [Q_rank, K_rank, V_rank] on each TP rank;
+  // gathering every rank only to scatter each chunk returns the exact same
+  // shards.
+  auto qkv_chunks = qkv.chunk(3, /*dim=*/-1);
   auto q = qkv_chunks[0];
   auto k = qkv_chunks[1];
   auto v = qkv_chunks[2];
-
-  // 3 * [s, b, head * head_dim]
-  if (tp_group_->world_size() > 1) {
-    q = xllm::parallel_state::scatter(q, tp_group_);
-    k = xllm::parallel_state::scatter(k, tp_group_);
-    v = xllm::parallel_state::scatter(v, tp_group_);
-  }
 
   // 3 * [s, b, head * head_dim] -> 3 * [s, b, head, head_dim]
   std::vector<int64_t> new_shape = {seq_len,
@@ -162,13 +152,12 @@ void compute_qwen2_vision_attention_torch(
 #endif  // defined(USE_CUDA) || defined(USE_DCU)
 
 #if defined(USE_NPU)
-void compute_qwen_vision_attention_fused(
+torch::Tensor compute_qwen_vision_attention_fused(
     const torch::Tensor& query,
     const torch::Tensor& key,
     const torch::Tensor& value,
-    torch::Tensor& output,
     const std::vector<int32_t>& cu_seq_len_vec,
-    float scale) {
+    double scale) {
   CHECK_GE(cu_seq_len_vec.size(), static_cast<size_t>(2));
   CHECK_EQ(cu_seq_len_vec.front(), 0);
 
@@ -191,7 +180,7 @@ void compute_qwen_vision_attention_fused(
                                                    /*is_decode=*/false,
                                                    /*softmax_lse_flag=*/false,
                                                    /*is_causal=*/false);
-  output.copy_(std::get<0>(attention_result).view_as(output));
+  return std::get<0>(attention_result).view_as(query);
 }
 #endif  // defined(USE_NPU)
 
@@ -263,10 +252,11 @@ torch::Tensor Qwen2VisionAttentionImpl::forward(
   // q and k are already [B*S, H, D] after the reshape above; just
   // flatten v to the same shape.
   v = v.view({B * S, v.size(2), v.size(3)});
-  torch::Tensor output = torch::zeros_like(q);
+  torch::Tensor output;
 
   // 5. store k/v cache and do attention
 #if defined(USE_MLU)
+  output = torch::zeros_like(q);
   std::optional<torch::Tensor> output_lse = std::nullopt;
 
   xllm::kernel::mlu::batch_prefill(q,
@@ -291,13 +281,16 @@ torch::Tensor Qwen2VisionAttentionImpl::forward(
                                    /*compute_dtype=*/"half",
                                    /*return_lse=*/false);
 #elif defined(USE_CUDA) || defined(USE_DCU)
+  output = torch::zeros_like(q);
   // CUDA/DCU path: use a pure PyTorch vision attention implementation that
   // matches Transformers Qwen2.5-VL VisionAttention. FlashInfer's precompiled
   // AOT kernels in this project do not support head_dim=80, so we intentionally
   // do not call FlashInfer here and run attention entirely in PyTorch instead.
   compute_qwen2_vision_attention_torch(q, k, v, output, cu_seq_len_vec, scale_);
 #elif defined(USE_NPU)
-  compute_qwen_vision_attention_fused(q, k, v, output, cu_seq_len_vec, scale_);
+  output = compute_qwen_vision_attention_fused(q, k, v, cu_seq_len_vec, scale_);
+#else
+  output = torch::zeros_like(q);
 #endif
 
   // context_layer = rearrange(output, "(b s) h d -> s b (h d)", b=batch_size)
