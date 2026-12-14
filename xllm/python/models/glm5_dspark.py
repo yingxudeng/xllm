@@ -168,9 +168,24 @@ class Glm5DSparkDecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype, device=device)
         self.mlp = GatedMLP(cfg.hidden_size, cfg.intermediate_size, cfg.tp_size, dtype, device)
 
-    def forward(self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        hidden = hidden + self.self_attn(self.input_layernorm(hidden), cos, sin)
-        return hidden + self.mlp(self.post_attention_layernorm(hidden))
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        residual: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if residual is None:
+            residual = hidden
+            normed = self.input_layernorm(hidden)
+            attn_out = self.self_attn(normed, cos, sin)
+            mlp_in, residual = self.post_attention_layernorm(attn_out, residual)
+            mlp_out = self.mlp(mlp_in)
+            return residual + mlp_out
+        normed, residual = self.input_layernorm(hidden, residual)
+        attn_out = self.self_attn(normed, cos, sin)
+        mlp_in, residual = self.post_attention_layernorm(attn_out, residual)
+        return self.mlp(mlp_in), residual
 
     def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
         for name in ("input_layernorm", "post_attention_layernorm"):
@@ -206,10 +221,21 @@ class Glm5DSparkModel(nn.Module):
         if rotation is not None:
             hidden = (hidden.to(rotation.dtype) @ rotation.T).to(hidden.dtype)
         cos, sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions.to(torch.long))
+        residual: torch.Tensor | None = None
         for layer in self.layers:
-            hidden = layer(hidden, cos, sin)
+            if residual is None:
+                residual = hidden
+                normed = layer.input_layernorm(hidden)
+                attn_out = layer.self_attn(normed, cos, sin)
+                mlp_in, residual = layer.post_attention_layernorm(attn_out, residual)
+                hidden = layer.mlp(mlp_in)
+            else:
+                hidden, residual = layer(hidden, cos, sin, residual)
             record_layer_event(layer.layer_id)
-        return self.norm(hidden)
+        if residual is None:
+            return self.norm(hidden)
+        hidden, _ = self.norm(hidden, residual)
+        return hidden
 
     def write_context_kv(
         self,
