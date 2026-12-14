@@ -294,6 +294,17 @@ def append_causal_tail(
     tail_width = rate - 1
     if tail_width <= 0:
         return selected_indices
+    if selected_indices.device.type == "npu":
+        try:
+            from xllm.python.kernels_npu.triton.kpool_append_tail import (
+                supports_triton_append_causal_tail,
+                triton_append_causal_tail,
+            )
+
+            if supports_triton_append_causal_tail(selected_indices, query_positions, rate):
+                return triton_append_causal_tail(selected_indices, query_positions, rate)
+        except Exception:
+            pass
     positions = query_positions.to(torch.int64)
     offsets = torch.arange(tail_width, dtype=torch.int64, device=positions.device)
     tail_start = torch.div(positions + 1, rate, rounding_mode="floor") * rate
