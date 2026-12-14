@@ -46,10 +46,14 @@ def get_cpu_arch() -> str:
 def get_ascend_platform() -> str:
     if not hasattr(get_ascend_platform, "_cached_platform"):
         set_npu_envs()
-        import acl
+        soc_env = os.environ.get("SOC_VERSION", "").strip().upper()
+        if soc_env:
+            soc_name = soc_env
+        else:
+            import acl
 
-        acl.init()
-        soc_name = acl.get_soc_name().upper()
+            acl.init()
+            soc_name = acl.get_soc_name().upper()
         if _b64("OTEwQg==") in soc_name:
             platform = "a2"
         elif _b64("QVNDRU5EOTEwXzkz") in soc_name or _b64("OTEwQw==") in soc_name:
@@ -60,6 +64,8 @@ def get_ascend_platform() -> str:
             platform = "a2"
         else:
             raise ValueError(f"Unsupported Ascend SoC for TileLang wheel: {soc_name}")
+        if soc_env:
+            logger.info("Detected Ascend platform %s from SOC_VERSION=%s", platform, soc_name)
         get_ascend_platform._cached_platform = platform
     return get_ascend_platform._cached_platform
 

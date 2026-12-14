@@ -1,3 +1,9 @@
+"""Legacy per-build TileLang cache helpers (absolute-path dependency keys).
+
+Deprecated for Ascend builds: use portable repo-relative variant keys in
+``targets/ascend/kernel_family_builder.py`` and ``targets/ascend/fast_cache.py``.
+"""
+
 from __future__ import annotations
 
 import hashlib

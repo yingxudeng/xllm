@@ -2,6 +2,7 @@ from pathlib import Path
 
 from ...common.manifest import KernelFamilyManifest
 from ...common.toolchain import find_required_executable
+from .kernel_family_builder import build_kernel_families as _build_kernel_families
 from .kernel_family_builder import build_kernel_family as _build_kernel_family
 from .kernel_registry import RegisteredKernelFamily, get_default_families
 from .toolchain import resolve_build_context
@@ -38,15 +39,11 @@ def build_kernels(
         device=device,
         bisheng_executable=find_required_executable("bisheng"),
     )
-    manifests = []
-    for family in get_default_families(kernel_names):
-        manifests.append(
-            _build_kernel_family(
-                family,
-                output_root=output_root,
-                context=context,
-                force=force,
-                jobs=jobs,
-            )
-        )
-    return manifests
+    families = get_default_families(kernel_names)
+    return _build_kernel_families(
+        families,
+        output_root=output_root,
+        context=context,
+        force=force,
+        jobs=jobs,
+    )

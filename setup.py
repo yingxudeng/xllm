@@ -14,11 +14,13 @@
 
 import argparse
 import glob
+import importlib.util
 import os
 import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 from setuptools import Command, Extension, find_namespace_packages, find_packages, setup
@@ -85,6 +87,21 @@ def _maybe_compile_tilelang_kernels(device: str, jobs: int | str | None = None) 
 
     env = os.environ.copy()
     base_dir = get_base_dir()
+
+    fast_cache_path = os.path.join(base_dir, "xllm", "compiler", "tilelang", "targets", "ascend", "fast_cache.py")
+    spec = importlib.util.spec_from_file_location("_xllm_tilelang_fast_cache", fast_cache_path)
+    if spec is not None and spec.loader is not None:
+        fast_cache_mod = importlib.util.module_from_spec(spec)
+        sys.modules["_xllm_tilelang_fast_cache"] = fast_cache_mod
+        spec.loader.exec_module(fast_cache_mod)
+        hit, fp = fast_cache_mod.try_fast_restore_tilelang(
+            repo_root=Path(base_dir),
+            output_root=Path(output_root),
+            device=target_platform,
+        )
+        if hit:
+            logger.info("TileLang Ascend kernels restored from fast cache (%s)", fp[:12])
+            return
 
     cmd = [
         sys.executable,

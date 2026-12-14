@@ -58,6 +58,19 @@ def main(argv: list[str] | None = None) -> None:
         if args.device is None:
             raise ValueError("--device is required for Ascend TileLang kernel compilation.")
         set_npu_envs()
+        from ..targets.ascend.fast_cache import save_tilelang_bundle_cache, try_fast_restore_tilelang
+
+        repo_root = Path(__file__).resolve().parents[4]
+        hit, fp = try_fast_restore_tilelang(
+            repo_root=repo_root,
+            output_root=output_root,
+            device=args.device,
+            kernel_names=args.kernels,
+            force=args.force,
+        )
+        if hit:
+            logger.info("TileLang Ascend kernels restored from fast cache (%s)", fp[:12])
+            return
         tilelang_root = prepare_tilelang_import()
         check_tilelang_artifacts(tilelang_root)
         from ..targets.ascend.build import build_kernels
@@ -68,6 +81,12 @@ def main(argv: list[str] | None = None) -> None:
             force=args.force,
             device=args.device,
             jobs=args.jobs,
+        )
+        save_tilelang_bundle_cache(
+            output_root,
+            fp,
+            [m.kernel_name for m in manifests],
+            force=args.force,
         )
     elif args.target == "cuda":
         from ..targets.cuda.build import build_kernels
