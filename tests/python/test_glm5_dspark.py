@@ -217,3 +217,34 @@ def test_checkpoint_loads_original_mla_and_context_weight_names(model: Glm5DSpar
     torch.testing.assert_close(model.model.embed_tokens.weight, tensors["embed_tokens.weight"])
     torch.testing.assert_close(model.lm_head.weight, tensors["lm_head.weight"])
     torch.testing.assert_close(model.markov_head.markov_w1.weight, tensors["markov_head.markov_w1.weight"])
+
+
+def test_attention_prepared_bmm_weights_match_einsum(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = Glm5DSparkConfig.from_dict(*split_parallel_config(_config()))
+    from xllm.python.models.glm5_dspark import Glm5DSparkAttention
+
+    attention = Glm5DSparkAttention(cfg, 0, torch.device("cpu"))
+    with torch.no_grad():
+        for param in attention.parameters():
+            param.normal_(0.0, 0.05)
+    key_weight, value_weight = attention._kv_weights()
+    attention._w_uk = key_weight.contiguous()
+    attention._w_uv = value_weight.transpose(1, 2).contiguous()
+
+    calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def _cpu_matmul_ein_sum(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        calls.append((tuple(x.shape), tuple(w.shape)))
+        return torch.bmm(x.transpose(0, 1), w).transpose(0, 1)
+
+    monkeypatch.setattr(glm5_dspark, "matmul_ein_sum", _cpu_matmul_ein_sum)
+
+    q_nope = torch.randn(4, cfg.n_heads, cfg.qk_nope_head_dim, dtype=cfg.dtype)
+    attn_out = torch.randn(4, cfg.n_heads, cfg.kv_lora_rank, dtype=cfg.dtype)
+    ref_q = torch.einsum("thd,hdr->thr", q_nope, key_weight)
+    ref_v = torch.einsum("thr,hvr->thv", attn_out, value_weight)
+    got_q = _cpu_matmul_ein_sum(q_nope, attention._w_uk)
+    got_v = _cpu_matmul_ein_sum(attn_out, attention._w_uv)
+    assert torch.allclose(got_q, ref_q, atol=1e-2, rtol=1e-2)
+    assert torch.allclose(got_v, ref_v, atol=1e-2, rtol=1e-2)
+    assert len(calls) == 2

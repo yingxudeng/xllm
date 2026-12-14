@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
+from xllm_kernel.ops.gemm import matmul_ein_sum
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
 
 from xllm.python.layers import (
@@ -117,6 +118,8 @@ class Glm5DSparkAttention(Attention):
         self.o_proj = RowParallelLinear(
             heads * cfg.v_head_dim, cfg.hidden_size, cfg.tp_size, dtype=dtype, device=device
         )
+        self.register_buffer("_w_uk", None, persistent=False)
+        self.register_buffer("_w_uv", None, persistent=False)
 
     def _kv_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
         # Views of the loaded TP shard: do not retain a second expanded KV weight.
@@ -124,6 +127,13 @@ class Glm5DSparkAttention(Attention):
             self.num_heads, self.cfg.qk_nope_head_dim + self.cfg.v_head_dim, self.cfg.kv_lora_rank
         )
         return weight.split((self.cfg.qk_nope_head_dim, self.cfg.v_head_dim), dim=1)
+
+    def process_weights_after_loading(self) -> None:
+        self.process_weights_after_loading()
+        if self.kv_b_proj.weight.device.type in ("npu", "privateuseone"):
+            key_weight, value_weight = self._kv_weights()
+            self._w_uk = key_weight.contiguous()
+            self._w_uv = value_weight.transpose(1, 2).contiguous()
 
     def project_context(
         self, hidden: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
@@ -137,12 +147,19 @@ class Glm5DSparkAttention(Attention):
         query = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden)))
         query = query.view(hidden.shape[0], self.num_heads, self.cfg.head_dim)
         q_nope, q_rope = query.split((self.cfg.qk_nope_head_dim, self.cfg.qk_rope_head_dim), dim=-1)
-        key_weight, value_weight = self._kv_weights()
-        q_latent = torch.einsum("thd,hdr->thr", q_nope, key_weight)
+        use_fused_bmm = self._w_uk is not None and self._w_uv is not None and hidden.shape[0] > 0
+        if use_fused_bmm:
+            q_latent = matmul_ein_sum(q_nope, self._w_uk)
+        else:
+            key_weight, value_weight = self._kv_weights()
+            q_latent = torch.einsum("thd,hdr->thr", q_nope, key_weight)
         q_pe = _apply_rope(q_rope, cos, sin, interleaved=self.cfg.rope_interleave)
         latent, key_pe = self.project_context(hidden, cos, sin)
         output = get_forward_context().attention_backend.execute_mla(q_latent.contiguous(), q_pe, latent, key_pe, self)
-        values = torch.einsum("thr,hvr->thv", output, value_weight)
+        if use_fused_bmm:
+            values = matmul_ein_sum(output, self._w_uv)
+        else:
+            values = torch.einsum("thr,hvr->thv", output, value_weight)
         return self.o_proj(values.reshape(hidden.shape[0], -1))
 
     def load_weights(self, weights: ScopedWeightLoader, context: ParallelLoadContext) -> None:
