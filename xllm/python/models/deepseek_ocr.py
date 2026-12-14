@@ -336,6 +336,15 @@ class LayerNorm2d(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.device.type == "npu" and x.ndim == 4 and x.numel() > 0:
+            y = F.layer_norm(
+                x.permute(0, 2, 3, 1),
+                (self.weight.shape[0],),
+                self.weight,
+                self.bias,
+                self.eps,
+            )
+            return y.permute(0, 3, 1, 2)
         u = x.mean(1, keepdim=True)
         s = (x - u).pow(2).mean(1, keepdim=True)
         x = (x - u) / torch.sqrt(s + self.eps)
@@ -503,6 +512,11 @@ class ClipFeedForward(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         hidden = self.fc1(x)
+        if hidden.device.type == "npu" and hidden.dtype in (torch.bfloat16, torch.float16, torch.float32):
+            npu_ops = getattr(torch.ops, "npu", None)
+            npu_fast_gelu = getattr(npu_ops, "npu_fast_gelu", None) if npu_ops is not None else None
+            if npu_fast_gelu is not None:
+                return cast("torch.Tensor", self.fc2(npu_fast_gelu(hidden)))
         return cast("torch.Tensor", self.fc2(hidden * torch.sigmoid(1.702 * hidden)))
 
 
