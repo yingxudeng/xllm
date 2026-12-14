@@ -24,6 +24,7 @@ PyCausalLM no longer calls model.forward() directly.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -50,14 +51,27 @@ def vision_grid_dimensions(grid_thw: torch.Tensor | list[list[int]]) -> list[lis
     return grid_thw
 
 
+_VISION_SPATIAL_POS_CACHE_MAX = 128
+_VISION_SPATIAL_POS_CACHE: OrderedDict[tuple[int, int, int, str, int | None], torch.Tensor] = OrderedDict()
+
+
 def vision_spatial_position_ids(
     patch_height: int, patch_width: int, merge_size: int, device: torch.device
 ) -> torch.Tensor:
+    key = (int(patch_height), int(patch_width), int(merge_size), device.type, device.index)
+    cached = _VISION_SPATIAL_POS_CACHE.get(key)
+    if cached is not None:
+        _VISION_SPATIAL_POS_CACHE.move_to_end(key)
+        return cached
     vertical = torch.arange(patch_height, device=device).unsqueeze(1).expand(-1, patch_width)
     horizontal = torch.arange(patch_width, device=device).unsqueeze(0).expand(patch_height, -1)
     ids = torch.stack((vertical, horizontal), dim=-1)
     merged_shape = (patch_height // merge_size, merge_size, patch_width // merge_size, merge_size, 2)
-    return ids.reshape(merged_shape).transpose(1, 2).reshape(-1, 2)
+    result = ids.reshape(merged_shape).transpose(1, 2).reshape(-1, 2)
+    _VISION_SPATIAL_POS_CACHE[key] = result
+    if len(_VISION_SPATIAL_POS_CACHE) > _VISION_SPATIAL_POS_CACHE_MAX:
+        _VISION_SPATIAL_POS_CACHE.popitem(last=False)
+    return result
 
 
 @dataclass(frozen=True)
