@@ -477,6 +477,21 @@ class Glm5NextVisionModel(nn.Module):
         )
         self.post_layernorm = VisionRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
 
+    def _get_downsample_linear_weight(self) -> torch.Tensor:
+        w = self.downsample.weight
+        cached = getattr(self, "_downsample_linear_cache", None)
+        if cached is not None and cached[0] is w and cached[1] == w._version:
+            return cached[2]
+        # Store packed (out_C, merge, merge, in_C) once and alias downsample.weight
+        # back onto the same storage (zero extra HBM) so F.linear reads contiguous memory.
+        with torch.no_grad():
+            packed = w.detach().permute(0, 2, 3, 1).contiguous()
+            aliased = packed.permute(0, 3, 1, 2)
+            w.set_(packed.untyped_storage(), 0, tuple(aliased.shape), tuple(aliased.stride()))
+            weight_2d = packed.view(self.downsample.out_channels, -1)
+        self._downsample_linear_cache = (w, w._version, weight_2d)
+        return weight_2d
+
     # -- forward -----------------------------------------------------------
 
     def forward(
@@ -514,10 +529,25 @@ class Glm5NextVisionModel(nn.Module):
 
         hidden_states = self.post_layernorm(hidden_states)
 
-        # Spatial merge via Conv2d downsample.
-        hidden_states = hidden_states.view(-1, merge, merge, hidden_states.shape[-1])
-        hidden_states = hidden_states.permute(0, 3, 1, 2)
-        hidden_states = self.downsample(hidden_states).view(-1, self.cfg.out_hidden_size)
+        # Spatial merge via Conv2d downsample (or equivalent F.linear on NPU).
+        if (
+            hidden_states.device.type == "npu"
+            and self.downsample.kernel_size == (merge, merge)
+            and self.downsample.stride == (merge, merge)
+            and self.downsample.padding == (0, 0)
+            and self.downsample.dilation == (1, 1)
+            and self.downsample.groups == 1
+        ):
+            weight_2d = self._get_downsample_linear_weight()
+            hidden_states = F.linear(
+                hidden_states.reshape(-1, merge * merge * hidden_states.shape[-1]),
+                weight_2d,
+                self.downsample.bias,
+            )
+        else:
+            hidden_states = hidden_states.view(-1, merge, merge, hidden_states.shape[-1])
+            hidden_states = hidden_states.permute(0, 3, 1, 2)
+            hidden_states = self.downsample(hidden_states).view(-1, self.cfg.out_hidden_size)
 
         return cast("torch.Tensor", self.merger(hidden_states))
 
@@ -699,8 +729,8 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
             combined = video_embeds if combined is None else torch.cat((combined, video_embeds), dim=0)
 
         if combined is not None:
-            mask = input_ids == self.image_token_id
-            n_mm_tokens = mask.sum().item()
+            indices = (input_ids == self.image_token_id).nonzero().flatten()
+            n_mm_tokens = indices.numel()
             expected = combined.shape[0]
             if n_mm_tokens != expected:
                 raise ValueError(
@@ -708,11 +738,15 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
                     f"token_id={self.image_token_id}, tokens={n_mm_tokens}, "
                     f"features={expected}"
                 )
-            if self.hidden_rotation is not None:
-                # Map the (unrotated) ViT output into the rotation-quantized
-                # LLM's hidden basis — see __init__ for the full rationale.
-                combined = combined @ self.hidden_rotation
-            inputs_embeds = inputs_embeds.masked_scatter(mask.unsqueeze(-1), combined.to(inputs_embeds.dtype))
+            if n_mm_tokens > 0:
+                if self.hidden_rotation is not None:
+                    # Map the (unrotated) ViT output into the rotation-quantized
+                    # LLM's hidden basis — see __init__ for the full rationale.
+                    combined = combined @ self.hidden_rotation
+                # Copy whole token rows; elementwise masked_scatter falls back to AI CPU on Ascend.
+                inputs_embeds.index_copy_(
+                    0, indices, combined.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)
+                )
 
         return MultimodalEmbeddings(inputs_embeds)
 
