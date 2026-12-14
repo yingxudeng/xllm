@@ -40,6 +40,7 @@ Data flow:
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -56,6 +57,7 @@ from xllm.python.models.glm5_next import (
     Glm5NextForCausalLM,
     Glm5NextModel,
 )
+from xllm.python.models.vision_parallel import data_parallel_encode
 
 # ---------------------------------------------------------------------------
 # Vision config
@@ -97,6 +99,8 @@ class Glm5NextVisionConfig:
     swiglu_limit: float = 10.0
     tp_size: int = 1
     tp_rank: int = 0
+    encoder_dp_size: int = 1
+    encoder_dp_rank: int = 0
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], parallel_config: dict[str, Any]) -> Glm5NextVisionConfig:
@@ -148,8 +152,10 @@ class Glm5NextVisionConfig:
                 default=10240,
             ),
             swiglu_limit=swiglu_limit,
-            tp_size=int(parallel_config.get("tp_size", 1)),
-            tp_rank=int(parallel_config.get("tp_rank", 0)),
+            tp_size=1 if bool(parallel_config.get("enable_mm_encoder_dp", d.get("enable_mm_encoder_dp", False))) else int(parallel_config.get("tp_size", 1)),
+            tp_rank=0 if bool(parallel_config.get("enable_mm_encoder_dp", d.get("enable_mm_encoder_dp", False))) else int(parallel_config.get("tp_rank", 0)),
+            encoder_dp_size=int(parallel_config.get("tp_size", 1)) if bool(parallel_config.get("enable_mm_encoder_dp", d.get("enable_mm_encoder_dp", False))) else 1,
+            encoder_dp_rank=int(parallel_config.get("tp_rank", 0)) if bool(parallel_config.get("enable_mm_encoder_dp", d.get("enable_mm_encoder_dp", False))) else 0,
         )
 
 
@@ -625,6 +631,7 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
         dtype = tcfg.dtype
 
         # Token IDs (flat or nested)
+        self.vision_cfg = vcfg
         self.image_token_id = int(config.get("image_token_id", text_cfg_dict.get("image_token_id", 154854)))
         self.vision_model = Glm5NextVisionModel(vcfg).to(device=device, dtype=dtype)
 
@@ -668,7 +675,52 @@ class Glm5NextVLModel(Glm5NextForCausalLM):
             ``image_embeds`` of shape ``(total_image_tokens, out_hidden_size)``
             where ``total_image_tokens = sum(grid_thw.prod(-1) // merge**2)``.
         """
+        if grid_thw.ndim != 2 or grid_thw.shape[1] != 3:
+            raise ValueError("GLM vision expects [items, 3] grids")
+        if self.vision_cfg.encoder_dp_size > 1:
+            return self._encode_data_parallel(pixel_values, grid_thw)
         return cast("torch.Tensor", self.vision_model(pixel_values, grid_thw))
+
+    def _encode_data_parallel(
+        self,
+        pixel_values: torch.Tensor,
+        grid_thw: torch.Tensor,
+    ) -> torch.Tensor:
+        """Validate grids and encode whole media items across text TP ranks.
+
+        Assigns largest items first by patch count so each image/video grid
+        keeps intact spatial RoPE and merging semantics. Idle ranks skip the
+        tower forward and still participate in the padded AllGather.
+        """
+        merge_size = self.vision_cfg.spatial_merge_size
+        grids = grid_thw.tolist()
+        if any(
+            t <= 0 or h <= 0 or w <= 0 or h % merge_size or w % merge_size
+            for t, h, w in grids
+        ):
+            raise ValueError(
+                "GLM vision grids must be positive and spatially divisible by the merge size"
+            )
+        patch_counts = [math.prod(grid) for grid in grids]
+        output_counts = [count // (merge_size * merge_size) for count in patch_counts]
+
+        def _run_local(local_pixels: torch.Tensor, indices: list[int]) -> torch.Tensor:
+            return cast("torch.Tensor", self.vision_model(local_pixels, grid_thw[indices]))
+
+        outputs = data_parallel_encode(
+            pixel_values,
+            patch_counts,
+            output_counts,
+            run_local=_run_local,
+            output_shape=(self.vision_cfg.out_hidden_size,),
+            rank=self.vision_cfg.encoder_dp_rank,
+            world_size=self.vision_cfg.encoder_dp_size,
+        )
+        if not outputs:
+            return pixel_values.new_empty(
+                (0, self.vision_cfg.out_hidden_size), dtype=self.vision_model.patch_embed.proj.weight.dtype
+            )
+        return torch.cat(outputs, dim=0)
 
     def get_input_embeddings(
         self,

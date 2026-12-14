@@ -27,6 +27,7 @@ limitations under the License.
 #include "core/framework/config/eplb_config.h"
 #include "core/framework/config/kernel_config.h"
 #include "core/framework/config/model_config.h"
+#include "core/framework/config/parallel_config.h"
 #include "core/framework/model/model_args.h"
 #include "core/framework/model/model_output.h"
 #include "core/framework/model/model_type.h"
@@ -238,6 +239,8 @@ PyCausalLM::PyCausalLM(const ModelContext& context,
   parallel_config["kv_split_rank"] = parallel_args.kv_split_rank();
   parallel_config["layerwise_split_size"] = layerwise_split_size;
   parallel_config["layerwise_split_rank"] = layerwise_split_rank;
+  parallel_config["enable_mm_encoder_dp"] =
+      ParallelConfig::get_instance().enable_mm_encoder_dp();
   py::dict constructor_config = model_config.attr(/*key=*/"copy")();
   constructor_config["enable_dsa_multi_stream"] =
       context.enable_dsa_multi_stream();
