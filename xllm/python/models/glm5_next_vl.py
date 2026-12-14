@@ -212,6 +212,24 @@ def _apply_rotary_pos_emb_vision(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        q.device.type == "npu"
+        and k.device == q.device
+        and q.ndim == 3
+        and k.ndim == 3
+        and q.dtype == k.dtype
+        and q.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and q.numel() > 0
+        and k.numel() > 0
+    ):
+        npu_ops = getattr(torch.ops, "npu", None)
+        npu_rotary_mul = getattr(npu_ops, "npu_rotary_mul", None) if npu_ops is not None else None
+        if npu_rotary_mul is not None:
+            cos_4d = cos.to(q.dtype).view(1, q.shape[0], 1, q.shape[2])
+            sin_4d = sin.to(q.dtype).view(1, q.shape[0], 1, q.shape[2])
+            q_embed = npu_rotary_mul(q.unsqueeze(0), cos_4d, sin_4d).squeeze(0)
+            k_embed = npu_rotary_mul(k.unsqueeze(0), cos_4d, sin_4d).squeeze(0)
+            return q_embed, k_embed
     orig_q_dtype = q.dtype
     orig_k_dtype = k.dtype
     q, k = q.float(), k.float()
