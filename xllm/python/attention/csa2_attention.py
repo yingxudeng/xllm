@@ -44,7 +44,29 @@ from xllm.python.models.deepseek_v41 import (
 )
 
 if TYPE_CHECKING:
-    from xllm.python.attention.backend import AttentionMetadata
+    import os
+import weakref
+
+from xllm.python import kernels
+from xllm.python.attention.backend import AttentionMetadata
+from xllm.python.layers.rotary_embedding import expand_half_rope_cos_sin
+
+_INTERLEAVED_ROPE_CACHE: dict[int, tuple[weakref.ref[torch.Tensor], torch.Tensor, torch.Tensor]] = {}
+
+
+def _expanded_rope_tables(cos_sin_cache: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    key = id(cos_sin_cache)
+    cached = _INTERLEAVED_ROPE_CACHE.get(key)
+    if cached is not None and cached[0]() is cos_sin_cache and cached[1].device == cos_sin_cache.device:
+        return cached[1], cached[2]
+    cos_table, sin_table = expand_half_rope_cos_sin(cos_sin_cache)
+    _INTERLEAVED_ROPE_CACHE[key] = (
+        weakref.ref(cos_sin_cache, lambda _, k=key: _INTERLEAVED_ROPE_CACHE.pop(k, None)),
+        cos_table,
+        sin_table,
+    )
+    return cos_table, sin_table
+
 
 # Softmax-scale exponent base of the sparse kernel's running-max floor.
 _NEG_INF_FLOOR = -1e30
@@ -88,6 +110,33 @@ def apply_interleaved_rope(
     inverse: bool = False,
 ) -> torch.Tensor:
     half = cos_sin_cache.size(-1) // 2
+    rope_dim = 2 * half
+    dim = x.size(-1)
+    if (
+        x.device.type == "npu"
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.dim() in (2, 3)
+        and x.numel() > 0
+        and half > 0
+        and dim >= rope_dim
+        and os.environ.get("XLLM_NPU_FUSED_V41", "1") != "0"
+        and hasattr(kernels, "npu_inplace_partial_rotary_mul")
+    ):
+        cos_table, sin_table = _expanded_rope_tables(cos_sin_cache)
+        pos_idx = positions.reshape(-1).to(device=cos_table.device, dtype=torch.int64)
+        cos = cos_table.index_select(0, pos_idx).to(dtype=x.dtype)
+        sin = sin_table.index_select(0, pos_idx).to(dtype=x.dtype)
+        out = x.contiguous().clone()
+        out_3d = out.unsqueeze(1) if out.dim() == 2 else out
+        kernels.npu_inplace_partial_rotary_mul(
+            out_3d,
+            cos,
+            sin,
+            dim - rope_dim,
+            rope_dim,
+            inverse=inverse,
+        )
+        return out
     rows = cos_sin_cache.index_select(0, positions.reshape(-1).to(torch.int64))
     cos = rows[..., :half].to(torch.float32)
     sin = rows[..., half:].to(torch.float32)

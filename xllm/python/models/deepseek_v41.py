@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Sequence, cast
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from xllm_kernel.ops.gemm import matmul_ein_sum
 
 from scripts.logger import logger
 from xllm.python import distributed as _distributed
@@ -33,7 +34,19 @@ from xllm.python.layers.attention import Attention
 from xllm.python.layers.embedding import HiddenParallelEmbedding
 from xllm.python.layers.layernorm import RMSNorm
 from xllm.python.layers.linear import ColumnParallelLinear, RowParallelLinear
-from xllm.python.layers.moe_parallel import dp_gather_tokens
+
+try:
+    import torch_npu
+except ImportError:
+    torch_npu = None
+
+from xllm.python.layers.moe_parallel import dp_gather_tokens, shared_expert_stream
+
+
+def _use_fused_v41_npu(device: torch.device) -> bool:
+    return device.type == "npu" and os.environ.get("XLLM_NPU_FUSED_V41", "1") != "0"
+
+
 from xllm.python.layers.rotary_embedding import RotaryEmbedding
 from xllm.python.model_executor.forward_context import (
     get_forward_context,
@@ -437,6 +450,8 @@ class DeepseekV41Attention(Attention):
             else None
         )
         self._csa2_ctx: Csa2LayerContext | None = None
+        self.register_buffer("_qkv_a_weight", None, persistent=False)
+        self.register_buffer("_o_a_weight_t", None, persistent=False)
 
     def process_weights_after_loading(self) -> None:
         if self.quant_mode == V41_QUANT_ASCEND:
@@ -444,6 +459,25 @@ class DeepseekV41Attention(Attention):
                 module.process_weights_after_loading()
             if self.indexer is not None:
                 self.indexer.process_weights_after_loading()
+        if (
+            isinstance(self.q_a_proj, nn.Linear)
+            and isinstance(self.kv_proj, nn.Linear)
+            and self.q_a_proj.weight.device.type == "npu"
+            and self.q_a_proj.weight.dtype in (torch.bfloat16, torch.float16)
+            and self.q_a_proj.weight.dtype == self.kv_proj.weight.dtype
+        ):
+            packed = torch.cat((self.q_a_proj.weight.detach(), self.kv_proj.weight.detach()), dim=0).contiguous()
+            self._qkv_a_weight = packed
+            q_rows = self.q_a_proj.weight.shape[0]
+            self.q_a_proj.weight.data = packed[:q_rows]
+            self.kv_proj.weight.data = packed[q_rows:]
+        if (
+            isinstance(self.o_a_proj, nn.Linear)
+            and self.o_a_proj.weight.device.type == "npu"
+            and self.o_a_proj.weight.dtype == torch.bfloat16
+        ):
+            wo_a = self.o_a_proj.weight.detach().view(self.n_local_groups, self.o_lora_rank, -1)
+            self._o_a_weight_t = wo_a.transpose(-2, -1).contiguous()
 
     def forward(
         self,
@@ -461,10 +495,16 @@ class DeepseekV41Attention(Attention):
         if not callable(execute_csa2):
             raise RuntimeError("DeepSeek-V4.1 requires the CSA2 attention backend")
         num_tokens = hidden.size(0)
-        qr = self.q_a_layernorm(self.q_a_proj(hidden))
+        if self._qkv_a_weight is not None and num_tokens == 1 and _use_fused_v41_npu(hidden.device):
+            # At num_tokens == 1, split(dim=-1) yields contiguous views for RMSNorm with a single GEMM.
+            q_a_out, kv_out = F.linear(hidden, self._qkv_a_weight).split((self.cfg.q_lora_rank, self.head_dim), dim=-1)
+            qr = self.q_a_layernorm(q_a_out)
+            kv = self.kv_a_layernorm(kv_out)
+        else:
+            qr = self.q_a_layernorm(self.q_a_proj(hidden))
+            kv = self.kv_a_layernorm(self.kv_proj(hidden))
         q = self.q_b_proj(qr).view(num_tokens, self.num_heads_local, self.head_dim)
         q = apply_interleaved_rope(q, positions, cos_sin_cache)
-        kv = self.kv_a_layernorm(self.kv_proj(hidden))
         kv = apply_interleaved_rope(kv, positions, cos_sin_cache)
         kv = fp8_act_qdq(kv)
         self._csa2_ctx = Csa2LayerContext(
@@ -476,8 +516,16 @@ class DeepseekV41Attention(Attention):
         attn_out = execute_csa2(q, kv, self)
         attn_out = apply_interleaved_rope(attn_out, positions, cos_sin_cache, inverse=True)
         out = attn_out.view(num_tokens, self.n_local_groups, -1)
-        wo_a = self.o_a_proj.weight.view(self.n_local_groups, self.o_lora_rank, -1)
-        o_low = torch.einsum("tgd,grd->tgr", out, wo_a)
+        if (
+            self._o_a_weight_t is not None
+            and _use_fused_v41_npu(out.device)
+            and out.dtype == torch.bfloat16
+            and num_tokens > 0
+        ):
+            o_low = matmul_ein_sum(out.contiguous(), self._o_a_weight_t)
+        else:
+            wo_a = self.o_a_proj.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+            o_low = torch.einsum("tgd,grd->tgr", out, wo_a)
         o = self.o_b_proj(o_low.reshape(num_tokens, -1))
         if self.cfg.tp_size > 1 and self.quant_mode != V41_QUANT_ASCEND:
             _distributed.tp_all_reduce(o)
@@ -517,9 +565,42 @@ class DeepseekV41TorchMLP(nn.Module):
         self.w1 = nn.Linear(cfg.hidden_size, inter, bias=False, dtype=dtype, device=device)
         self.w3 = nn.Linear(cfg.hidden_size, inter, bias=False, dtype=dtype, device=device)
         self.w2 = nn.Linear(inter, cfg.hidden_size, bias=False, dtype=dtype, device=device)
+        self.register_buffer("_w13", None, persistent=False)
+
+    def process_weights_after_loading(self) -> None:
+        if self.w1.weight.device.type == "npu" and self.w1.weight.dtype in (torch.bfloat16, torch.float16):
+            packed = torch.cat((self.w1.weight.detach(), self.w3.weight.detach()), dim=0).contiguous()
+            self._w13 = packed
+            inter = self.w1.weight.shape[0]
+            self.w1.weight.data = packed[:inter]
+            self.w3.weight.data = packed[inter:]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self._w13 is not None and _use_fused_v41_npu(x.device):
+            return _swiglu_clamped_packed(x, F.linear(x, self._w13), self.w2, self.swiglu_limit)
         return _swiglu_clamped(x, self.w1(x), self.w3(x), self.w2, self.swiglu_limit)
+
+
+def _swiglu_clamped_packed(
+    x: torch.Tensor,
+    gate_up: torch.Tensor,
+    w2: nn.Module,
+    limit: float,
+) -> torch.Tensor:
+    if torch_npu is not None and gate_up.device.type == "npu" and gate_up.numel() > 0:
+        if 0.0 < limit < 1_000_000.0:
+            activated = torch_npu.npu_clipped_swiglu(
+                gate_up.float(),
+                dim=-1,
+                alpha=1.0,
+                limit=limit,
+                bias=0.0,
+                interleaved=False,
+            )
+            return w2(activated.to(x.dtype))
+        return w2(kernels.silu_and_mul(gate_up))
+    gate_proj, up_proj = gate_up.chunk(2, dim=-1)
+    return _swiglu_clamped(x, gate_proj, up_proj, w2, limit)
 
 
 def _swiglu_clamped(
@@ -586,6 +667,35 @@ class DeepseekV41MoE(nn.Module):
         self.shared_w1 = nn.Linear(hidden, inter, bias=False, dtype=dtype, device=device)
         self.shared_w2 = nn.Linear(inter, hidden, bias=False, dtype=dtype, device=device)
         self.shared_w3 = nn.Linear(hidden, inter, bias=False, dtype=dtype, device=device)
+        self.register_buffer("_shared_w13", None, persistent=False)
+        self._experts_transposed = False
+        self._shared_stream: Any = None
+
+    def process_weights_after_loading(self) -> None:
+        if self.shared_w1.weight.device.type == "npu" and self.shared_w1.weight.dtype in (
+            torch.bfloat16,
+            torch.float16,
+        ):
+            packed = torch.cat((self.shared_w1.weight.detach(), self.shared_w3.weight.detach()), dim=0).contiguous()
+            self._shared_w13 = packed
+            inter = self.shared_w1.weight.shape[0]
+            self.shared_w1.weight.data = packed[:inter]
+            self.shared_w3.weight.data = packed[inter:]
+            self._shared_stream = shared_expert_stream(self.shared_w1.weight.device)
+        if (
+            not self._experts_transposed
+            and self.experts_w13.device.type == "npu"
+            and self.experts_w13.dtype in (torch.bfloat16, torch.float16)
+        ):
+            w13_t = self.experts_w13.data.transpose(1, 2).contiguous()
+            w2_t = self.experts_w2.data.transpose(1, 2).contiguous()
+            self.experts_w13.data = torch.empty(0, dtype=w13_t.dtype, device=w13_t.device)
+            self.experts_w2.data = torch.empty(0, dtype=w2_t.dtype, device=w2_t.device)
+            w13_nz, w2_nz = kernels.prepare_grouped_moe_weights(w13_t, w2_t)
+            del w13_t, w2_t
+            self.experts_w13.data = w13_nz
+            self.experts_w2.data = w2_nz
+            self._experts_transposed = True
 
     def _selection_logits(
         self,
@@ -614,12 +724,39 @@ class DeepseekV41MoE(nn.Module):
         if self.norm_topk_prob and self.topk > 1:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
         weights = weights * self.routed_scaling
+        w13 = self.experts_w13 if self._experts_transposed else self.experts_w13.transpose(1, 2)
+        w2 = self.experts_w2 if self._experts_transposed else self.experts_w2.transpose(1, 2)
+        use_fused = _use_fused_v41_npu(x.device)
+        if use_fused and self._shared_w13 is not None and self._shared_stream is not None and x.shape[0] > 1:
+            main_stream = torch.npu.current_stream(x.device)
+            self._shared_stream.wait_stream(main_stream)
+            with torch.npu.stream(self._shared_stream):
+                shared_out = _swiglu_clamped_packed(x, F.linear(x, self._shared_w13), self.shared_w2, self.swiglu_limit)
+            y = kernels.grouped_moe_bf16(
+                x,
+                weights,
+                indices.to(torch.int32),
+                w13,
+                w2,
+                self.n_routed_experts,
+                self.start_expert_id,
+                self.num_experts_per_rank,
+                swiglu_limit=self.swiglu_limit,
+                router_weight_before_down=True,
+            )
+            if self.ep_size > 1:
+                _distributed.moe_ep_all_reduce(y)
+            main_stream.wait_stream(self._shared_stream)
+            shared_out.record_stream(main_stream)
+            y += shared_out.float()
+            return scatter_state.scatter(y.type_as(x)).view(shape)
+
         y = kernels.grouped_moe_bf16(
             x,
             weights,
             indices.to(torch.int32),
-            self.experts_w13.transpose(1, 2),
-            self.experts_w2.transpose(1, 2),
+            w13,
+            w2,
             self.n_routed_experts,
             self.start_expert_id,
             self.num_experts_per_rank,
@@ -628,7 +765,11 @@ class DeepseekV41MoE(nn.Module):
         )
         if self.ep_size > 1:
             _distributed.moe_ep_all_reduce(y)
-        y += _swiglu_clamped(x, self.shared_w1(x), self.shared_w3(x), self.shared_w2, self.swiglu_limit).float()
+        if use_fused and self._shared_w13 is not None:
+            shared_out = _swiglu_clamped_packed(x, F.linear(x, self._shared_w13), self.shared_w2, self.swiglu_limit)
+        else:
+            shared_out = _swiglu_clamped(x, self.shared_w1(x), self.shared_w3(x), self.shared_w2, self.swiglu_limit)
+        y += shared_out.float()
         return scatter_state.scatter(y.type_as(x)).view(shape)
 
 
@@ -927,14 +1068,17 @@ class DeepseekV41ForCausalLM(PyModelBase):
                 loader.get_tensor(ck + "attn.kv_norm.weight"),
             )
             self._load_attention_extras(loader, i, _linear)
+            self.model.layers[i].self_attn.process_weights_after_loading()
             mlp = self.model.layers[i].mlp
             if isinstance(mlp, DeepseekV41MoE):
                 self._load_torch_moe(loader, i)
                 for name in ("w1", "w2", "w3"):
                     _linear(ck + f"ffn.shared_experts.{name}", pm + f"mlp.shared_{name}")
+                mlp.process_weights_after_loading()
             elif isinstance(mlp, DeepseekV41TorchMLP):
                 for name in ("w1", "w2", "w3"):
                     _linear(ck + f"ffn.{name}", pm + f"mlp.{name}")
+                mlp.process_weights_after_loading()
             self._load_engram(loader, i)
 
     def _load_torch_moe(self, loader: W8A8WeightLoader, layer_id: int) -> None:
