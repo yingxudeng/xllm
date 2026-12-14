@@ -121,6 +121,31 @@ class _WanAttentionProcessor:
         return attn.to_out[1](attn.to_out[0](output.flatten(-2)))
 
 
+_TRITON_FP32_LN = None
+_TRITON_FP32_LN_CHECKED = False
+
+
+def _apply_fp32_layer_norm(states: torch.Tensor, norm: torch.nn.Module) -> torch.Tensor:
+    global _TRITON_FP32_LN, _TRITON_FP32_LN_CHECKED
+    if states.device.type == "npu":
+        if not _TRITON_FP32_LN_CHECKED:
+            try:
+                from xllm.python.kernels_npu.triton.fp32_layer_norm import (
+                    supports_triton_fp32_layer_norm,
+                    triton_fp32_layer_norm,
+                )
+
+                _TRITON_FP32_LN = (supports_triton_fp32_layer_norm, triton_fp32_layer_norm)
+            except Exception:
+                _TRITON_FP32_LN = None
+            _TRITON_FP32_LN_CHECKED = True
+        if _TRITON_FP32_LN is not None:
+            supports_fn, kernel_fn = _TRITON_FP32_LN
+            if supports_fn(states, norm):
+                return kernel_fn(states, norm)
+    return norm(states.float()).type_as(states)
+
+
 class WanI2VBlock(torch.nn.Module):
     """Wan2.1 block with shared CFG preparation and startup-bound arithmetic."""
 
@@ -164,7 +189,7 @@ class WanI2VBlock(torch.nn.Module):
         ffn_modulation: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         shift, scale, gate = ffn_modulation
-        normalized = self.norm2(states.float()).type_as(states) if self._cross_attn_norm else states
+        normalized = _apply_fp32_layer_norm(states, self.norm2) if self._cross_attn_norm else states
         # Keep the BF16 cross-attention residual boundary before norm3.
         states = states + self.attn2(normalized, context, None, None)
         normalized = self._norm_modulation(states, scale, shift, self.norm3.eps)
