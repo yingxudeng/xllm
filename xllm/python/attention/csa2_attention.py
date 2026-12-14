@@ -186,6 +186,152 @@ def _token_cache_slots(
 _GRAPH_TOKEN_CAPACITY_SERVING_CAP = 32768
 
 
+# --- V4.1 compressor Triton pooling (always on when guards hold) -------------
+_v41_compressor_fallback_logged = False
+_v41_compressor_active_logged = False
+_V41_COMPRESSOR_MODULE: Any = None
+
+
+def _log_v41_compressor_fallback(reason: str) -> None:
+    """One-shot warning when the fused compressor declines (guard failure)."""
+    global _v41_compressor_fallback_logged
+    if _v41_compressor_fallback_logged:
+        return
+    _v41_compressor_fallback_logged = True
+    logger.warning(f"fused V4.1 compressor is inactive ({reason}); staying on the pure-torch pooling path")
+
+
+def _log_v41_compressor_active() -> None:
+    """One-shot info when the fused V4.1 Triton compressor first returns a result."""
+    global _v41_compressor_active_logged
+    if not _v41_compressor_active_logged:
+        _v41_compressor_active_logged = True
+        logger.info("fused V4.1 compressor Triton path active (op=xllm.python.kernels_npu.triton.compressor)")
+
+
+def _get_v41_compressor_module() -> Any:
+    """Import the Triton compressor module once (None where triton is absent)."""
+    global _V41_COMPRESSOR_MODULE
+    if _V41_COMPRESSOR_MODULE is None:
+        try:
+            from xllm.python.kernels_npu.triton import compressor as _module
+        except Exception:  # noqa: BLE001 - torch_npu/triton absent on CPU-only hosts.
+            return None
+        _V41_COMPRESSOR_MODULE = _module
+    return _V41_COMPRESSOR_MODULE
+
+
+def _v41_compressor_triton_reason(
+    ratio: int,
+    kv_state: torch.Tensor | None,
+    score_state: torch.Tensor | None,
+) -> str | None:
+    """Static guard deciding whether the fused ratio-2 Triton compressor can run."""
+    if ratio != 2:
+        return f"unsupported ratio {ratio}"
+    if kv_state is None or score_state is None:
+        return "no compressor state ring"
+    if kv_state.dtype != torch.float32 or score_state.dtype != torch.float32:
+        return "ring state not fp32"
+    if kv_state.dim() != 3 or score_state.dim() != 3 or kv_state.shape != score_state.shape:
+        return "ring state not matching [blocks, rows, dim]"
+    state_rows = kv_state.size(1)
+    width = kv_state.size(2)
+    if state_rows < 2 or state_rows % 2 != 0:
+        return f"ring rows {state_rows} not positive even"
+    if width <= 0 or (width & (width - 1)) != 0:
+        return f"ring width {width} not power of two"
+    if not kv_state.is_contiguous() or not score_state.is_contiguous():
+        return "ring state not contiguous"
+    if kv_state.device.type not in ("npu", "privateuseone"):
+        return "not an NPU device"
+    if _get_v41_compressor_module() is None:
+        return "triton compressor unavailable"
+    return None
+
+
+def _v41_compressor_swa_gate(
+    dsa: Any,
+    layer_id: int,
+    ori_cache_idx: int,
+    ring_blocks: int | None = None,
+) -> tuple[torch.Tensor | None, str | None]:
+    """Resolve the SWA read table and check whether single-block ring assumptions hold."""
+    block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, ori_cache_idx)
+    if block_table is None or block_table.numel() == 0:
+        return block_table, "no swa block table"
+    if ring_blocks is not None and ring_blocks != 1:
+        return block_table, f"swa ring spans {ring_blocks} blocks"
+    return block_table, None
+
+
+def _v41_compressor_num_cores() -> int:
+    module = _get_v41_compressor_module()
+    if module is None:
+        return 0
+    try:
+        return int(module._cube_core_num())
+    except Exception as exc:  # noqa: BLE001 - missing device properties.
+        _log_v41_compressor_fallback(f"core count unavailable: {exc}")
+        return 0
+
+
+def _v41_compressor_pool_triton(
+    kv_seq: torch.Tensor,
+    score_seq: torch.Tensor,
+    kv_state: torch.Tensor,
+    score_state: torch.Tensor,
+    start_pos: torch.Tensor,
+    used_len: int | torch.Tensor,
+    block_id: torch.Tensor,
+    *,
+    max_query_len: int | None = None,
+    output_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor | None:
+    """Pool one segment's ratio-2 groups with the Triton kernel."""
+    module = _get_v41_compressor_module()
+    if module is None:
+        return None
+    q_len = int(kv_seq.size(0))
+    if q_len <= 0:
+        return None
+    num_cores = _v41_compressor_num_cores()
+    if num_cores <= 0:
+        return None
+    dev = kv_seq.device
+    head_dim = int(kv_seq.size(1))
+    used_len_scalar = (
+        used_len.to(torch.int32).reshape(())
+        if torch.is_tensor(used_len)
+        else torch.full((), int(used_len), dtype=torch.int32, device=dev)
+    )
+    meta = torch.stack(
+        (
+            start_pos.to(torch.int32).reshape(()),
+            used_len_scalar,
+            torch.zeros((), dtype=torch.int32, device=dev),
+            torch.zeros((), dtype=torch.int32, device=dev),
+            block_id.to(torch.int32).reshape(()),
+        )
+    ).reshape(5, 1)
+    out = torch.empty(q_len, head_dim, dtype=output_dtype, device=dev)
+    try:
+        module.compressor_from_projected(
+            kv_seq.contiguous(),
+            score_seq.contiguous(),
+            kv_state,
+            score_state,
+            meta.contiguous(),
+            out,
+            max_query_len=q_len if max_query_len is None else int(max_query_len),
+            num_cores=num_cores,
+        )
+    except Exception as exc:  # noqa: BLE001 - a declining op must not break serving.
+        _log_v41_compressor_fallback(f"op raised: {exc}")
+        return None
+    return out
+
+
 class Csa2AttentionBackend(DsaAttentionBackend):
     def __init__(
         self,
@@ -361,6 +507,112 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             scatter_by_slot(layer_cache.swa, swa_slot, kv)
         return output
 
+    def _compress_decode_rows(
+        self,
+        layer: Any,
+        ctx: Csa2LayerContext,
+        dsa: DsaMetadata,
+        layer_cache: Any,
+        mapping: _CompressedAttentionCacheMapping,
+        ctx_lens: torch.Tensor,
+        swa_slot: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Batch single-token decode/verify rows while preserving ring read-before-write."""
+        kv, scores = layer.compress_kv_score(ctx.x)
+        num_rows = ctx.x.size(0)
+        rows = torch.arange(num_rows, device=ctx.x.device)
+        decode_ctx_lens = ctx_lens[:num_rows]
+        valid = decode_ctx_lens > 0
+        positions = decode_ctx_lens.to(torch.int64) - 1
+        ratio = layer.mode.compress_ratio
+        group_rows = torch.div(positions, ratio, rounding_mode="floor")
+        if ratio == 1:
+            return layer.compress_rmsnorm(kv), ctx.positions.to(torch.int64), group_rows, rows, valid
+
+        kv_state = layer_cache.compress_kv_state
+        score_state = layer_cache.compress_score_state
+        has_swa_slot = swa_slot is not None and swa_slot.numel() > 0
+        if has_swa_slot and _v41_compressor_triton_reason(ratio, kv_state, score_state) is None:
+            block_table, reason = _v41_compressor_swa_gate(dsa, layer.layer_id, mapping.ori_cache_idx)
+            if reason is None and block_table is not None and block_table.size(0) >= num_rows:
+                block_size = layer_cache.swa.size(1)
+                if block_size % 2 == 0 and kv_state.size(1) == block_size:
+                    try:
+                        pooled = _get_v41_compressor_module().compressor_decode_from_projected(
+                            kv.contiguous(),
+                            scores.contiguous(),
+                            kv_state,
+                            score_state,
+                            decode_ctx_lens,
+                            block_table[:num_rows],
+                            block_size=block_size,
+                            output_dtype=torch.float32 if ctx.x.dtype == torch.float32 else torch.bfloat16,
+                        )
+                        _log_v41_compressor_active()
+                        starts = (group_rows * ratio).clamp(0, ctx.cos_sin_cache.size(0) - 1)
+                        return (
+                            layer.compress_rmsnorm(pooled.to(ctx.x.dtype)),
+                            starts,
+                            group_rows,
+                            rows,
+                            valid & (decode_ctx_lens % ratio == 0),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - fall back cleanly on op decline.
+                        _log_v41_compressor_fallback(f"decode op raised: {exc}")
+
+        if kv_state is None or score_state is None:
+            previous_kv, previous_scores = kv, scores
+        else:
+            state_rows = kv_state.size(1)
+            block_table = _get_layer_cache_tensor(dsa.block_tables, layer.layer_id, mapping.ori_cache_idx)
+            safe_pos = positions.clamp_min(0)
+            safe_prev_pos = (positions - 1).clamp_min(0)
+            if block_table is None:
+                blocks = torch.zeros_like(positions)
+                prev_blocks = blocks
+            else:
+                block_size = layer_cache.swa.size(1)
+                cols = torch.div(safe_pos, block_size, rounding_mode="floor") % block_table.size(1)
+                prev_cols = torch.div(safe_prev_pos, block_size, rounding_mode="floor") % block_table.size(1)
+                blocks = block_table[rows, cols].to(torch.int64).clamp_min(0)
+                prev_blocks = block_table[rows, prev_cols].to(torch.int64).clamp_min(0)
+            slots = blocks * state_rows + safe_pos % state_rows
+            previous_slots = prev_blocks * state_rows + safe_prev_pos % state_rows
+            preceding = (
+                (blocks[:, None] == blocks[None, :])
+                & (positions[:, None] - 1 == positions[None, :])
+                & (rows[:, None] > rows[None, :])
+                & valid[None, :]
+            )
+            previous_rows = torch.where(preceding, rows[None, :], -1).amax(dim=1)
+            in_batch = (previous_rows >= 0).unsqueeze(-1)
+            previous_kv = torch.where(
+                in_batch,
+                kv[previous_rows.clamp_min(0)],
+                kv_state.view(-1, kv.size(-1))[previous_slots],
+            )
+            previous_scores = torch.where(
+                in_batch,
+                scores[previous_rows.clamp_min(0)],
+                score_state.view(-1, scores.size(-1))[previous_slots],
+            )
+
+        members = torch.stack((previous_kv, kv), dim=1)
+        gates = torch.stack((previous_scores, scores), dim=1).softmax(dim=1)
+        pooled = (members * gates).sum(dim=1).to(ctx.x.dtype)
+        if has_swa_slot and kv_state is not None and score_state is not None:
+            park = valid & (positions % ratio == 0)
+            park_slots = torch.where(park, swa_slot[:num_rows], -1)
+            overwritten = (
+                (park_slots[:, None] == park_slots[None, :]) & (rows[:, None] < rows[None, :]) & park[None, :]
+            ).any(dim=1)
+            park_slots = torch.where(park & ~overwritten, park_slots, -1)
+            scatter_by_slot(kv_state.view(-1, kv.size(-1)), park_slots, kv)
+            scatter_by_slot(score_state.view(-1, scores.size(-1)), park_slots, scores)
+        starts = (group_rows * ratio).clamp(0, ctx.cos_sin_cache.size(0) - 1)
+        commit = valid & (decode_ctx_lens % ratio == 0)
+        return layer.compress_rmsnorm(pooled), starts, group_rows, rows, commit
+
     def _run_compressor(
         self,
         layer: Any,
@@ -380,100 +632,147 @@ class Csa2AttentionBackend(DsaAttentionBackend):
         kv_state_flat = kv_state.view(-1, layer_cache.swa.size(-1)) if kv_state is not None else None
         score_state_flat = score_state.view(-1, layer_cache.swa.size(-1)) if score_state is not None else None
 
-        latent_rows: list[torch.Tensor] = []
-        group_starts: list[torch.Tensor] = []
-        slot_rows: list[torch.Tensor] = []
-        slot_seqs: list[torch.Tensor] = []
-        slot_masks: list[torch.Tensor] = []
-        token_offset = 0
-        for seq, q_len in enumerate(q_lens):
-            ctx_len = ctx_lens[seq]
-            prev_ctx = ctx_len - q_len
-            # Padded graph rows (ctx <= 0) stay fully inert: no parking, no
-            # commit, so a garbage block-table entry can never be written.
-            seq_valid = ctx_len > 0
-            x_seq = ctx.x[token_offset : token_offset + q_len]
-            rows = torch.arange(q_len, device=ctx.x.device)
-            # Fixed commit capacity: a chunk of q_len tokens completes at most
-            # q_len // ratio + 1 groups (the group straddling each boundary).
-            capacity = q_len // ratio + 1
-            g = torch.arange(capacity, device=ctx.x.device)
-            group_idx = torch.div(prev_ctx, ratio, rounding_mode="floor") + g
-            commit_mask = g < (
-                torch.div(ctx_len, ratio, rounding_mode="floor") - torch.div(prev_ctx, ratio, rounding_mode="floor")
-            )
-            commit_mask = commit_mask & seq_valid
-            if ratio == 1:
-                kv_seq, _ = layer.compress_kv_score(x_seq)
-                latent_rows.append(layer.compress_rmsnorm(kv_seq))
-                group_starts.append(ctx.positions[token_offset : token_offset + q_len].to(torch.int64))
-                rows_segment = group_idx[:q_len]
-                mask_segment = commit_mask[:q_len]
-            else:
-                kv_seq, score_seq = layer.compress_kv_score(x_seq)
-                # Pool the groups committed by this forward; a member inside
-                # the chunk reads the fresh projection, one before the chunk
-                # start reads its parked copy from the state ring.
-                member_pos = group_idx.unsqueeze(-1) * ratio + torch.arange(ratio, device=ctx.x.device)
-                in_chunk = (member_pos >= prev_ctx).unsqueeze(-1)
-                member_row = (member_pos - prev_ctx).clamp(0, q_len - 1)
-                if kv_state_flat is not None and score_state_flat is not None:
-                    positions = member_pos.clamp_min(0)
-                    block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.ori_cache_idx)
-                    block_size = layer_cache.swa.size(1)
-                    parked_slot = (
-                        _cache_slots(block_table, seq, positions, block_size)
-                        if block_table is not None
-                        else positions % block_size
-                    )
-                    member_kv = torch.where(in_chunk, kv_seq[member_row], kv_state_flat[parked_slot])
-                    member_score = torch.where(in_chunk, score_seq[member_row], score_state_flat[parked_slot])
-                else:
-                    member_kv = kv_seq[member_row]
-                    member_score = score_seq[member_row]
-                # Read old partial-group members before a long chunk wraps
-                # its new state onto the same ring slots.
-                pos = prev_ctx + rows
-                park_mask = ((pos + 1) % ratio != 0) & seq_valid
-                if (
-                    swa_slot is not None
-                    and swa_slot.numel() > 0
-                    and kv_state_flat is not None
-                    and score_state_flat is not None
-                ):
-                    slot_seq = swa_slot[token_offset : token_offset + q_len]
-                    park_slot = torch.where(park_mask, slot_seq, -1)
-                    park_kv, park_score = kv_seq, score_seq
-                    if not dsa.is_acl_graph:
-                        park_slot, park_rows = last_ring_writes(park_slot, rows, slot_capacity=kv_state_flat.size(0))
-                        park_kv, park_score = kv_seq[park_rows], score_seq[park_rows]
-                    scatter_by_slot(kv_state_flat, park_slot, park_kv)
-                    scatter_by_slot(score_state_flat, park_slot, park_score)
-                gate = member_score.softmax(dim=1)
-                pooled = (member_kv * gate).sum(dim=1)
-                # RMSNorm AFTER pooling, BEFORE RoPE.
-                latent_rows.append(layer.compress_rmsnorm(pooled.to(ctx.x.dtype)))
-                # Garbage rows (beyond this sequence's commit count) keep a
-                # valid non-negative rope position; the slot mask keeps them
-                # unwritten. The lower clamp also catches fully padded rows
-                # (ctx_len <= 0 -> group_idx = -1), which stay inert via the
-                # mask but still flow through apply_interleaved_rope.
-                group_starts.append((group_idx * ratio).clamp(0, ctx.cos_sin_cache.size(0) - 1))
-                rows_segment = group_idx
-                mask_segment = commit_mask
-            slot_rows.append(rows_segment)
-            slot_seqs.append(torch.full_like(rows_segment, seq))
-            slot_masks.append(mask_segment)
-            token_offset += q_len
-
         index_block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.index_cache_idx)
         key_block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.cmp_cache_idx)
-        if latent_rows:
-            latent = torch.cat(latent_rows, dim=0)
-            all_starts = torch.cat(group_starts, dim=0)
-            all_slot_rows = torch.cat(slot_rows, dim=0)
-            all_slot_seqs = torch.cat(slot_seqs, dim=0)
-            all_slot_mask = torch.cat(slot_masks, dim=0)
+        has_latent = False
+
+        if q_lens and all(int(q) == 1 for q in q_lens) and ratio in (1, 2):
+            latent, all_starts, all_slot_rows, all_slot_seqs, all_slot_mask = self._compress_decode_rows(
+                layer, ctx, dsa, layer_cache, mapping, ctx_lens, swa_slot
+            )
+            has_latent = True
+        else:
+            latent_rows: list[torch.Tensor] = []
+            group_starts: list[torch.Tensor] = []
+            slot_rows: list[torch.Tensor] = []
+            slot_seqs: list[torch.Tensor] = []
+            slot_masks: list[torch.Tensor] = []
+            token_offset = 0
+            swa_bs = layer_cache.swa.size(1) if layer_cache.swa is not None else self.sliding_window
+            swa_ring_blocks = (self.sliding_window - 1) // swa_bs + 1 if swa_bs > 0 else 0
+            has_swa_slot = swa_slot is not None and swa_slot.numel() > 0
+            for seq, q_len in enumerate(q_lens):
+                ctx_len = ctx_lens[seq]
+                prev_ctx = ctx_len - q_len
+                # Padded graph rows (ctx <= 0) stay fully inert: no parking, no
+                # commit, so a garbage block-table entry can never be written.
+                seq_valid = ctx_len > 0
+                x_seq = ctx.x[token_offset : token_offset + q_len]
+                rows = torch.arange(q_len, device=ctx.x.device)
+                # Fixed commit capacity: a chunk of q_len tokens completes at most
+                # q_len // ratio + 1 groups (the group straddling each boundary).
+                capacity = q_len // ratio + 1
+                g = torch.arange(capacity, device=ctx.x.device)
+                group_idx = torch.div(prev_ctx, ratio, rounding_mode="floor") + g
+                commit_mask = g < (
+                    torch.div(ctx_len, ratio, rounding_mode="floor") - torch.div(prev_ctx, ratio, rounding_mode="floor")
+                )
+                commit_mask = commit_mask & seq_valid
+                if ratio == 1:
+                    kv_seq, _ = layer.compress_kv_score(x_seq)
+                    latent_rows.append(layer.compress_rmsnorm(kv_seq))
+                    group_starts.append(ctx.positions[token_offset : token_offset + q_len].to(torch.int64))
+                    rows_segment = group_idx[:q_len]
+                    mask_segment = commit_mask[:q_len]
+                else:
+                    kv_seq, score_seq = layer.compress_kv_score(x_seq)
+                    triton_pooled = None
+                    if (
+                        has_swa_slot
+                        and _v41_compressor_triton_reason(ratio, kv_state, score_state) is None
+                        and kv_state is not None
+                        and kv_state.size(1) == swa_bs
+                    ):
+                        block_table, reason = _v41_compressor_swa_gate(
+                            dsa, layer_id, mapping.ori_cache_idx, swa_ring_blocks
+                        )
+                        if reason is None and block_table is not None and seq < block_table.size(0):
+                            used_len_tensor = torch.where(
+                                seq_valid,
+                                torch.full((), int(q_len), dtype=torch.int32, device=ctx.x.device),
+                                torch.zeros((), dtype=torch.int32, device=ctx.x.device),
+                            )
+                            triton_pooled = _v41_compressor_pool_triton(
+                                kv_seq,
+                                score_seq,
+                                kv_state,
+                                score_state,
+                                start_pos=prev_ctx.clamp_min(0),
+                                used_len=used_len_tensor,
+                                block_id=block_table[seq, 0],
+                                max_query_len=q_len,
+                                output_dtype=torch.float32 if ctx.x.dtype == torch.float32 else torch.bfloat16,
+                            )
+                    if triton_pooled is not None:
+                        _log_v41_compressor_active()
+                        offsets = (group_idx * ratio + (ratio - 1) - prev_ctx).clamp(0, q_len - 1)
+                        pooled_rows = triton_pooled[offsets]
+                        latent_rows.append(layer.compress_rmsnorm(pooled_rows.to(ctx.x.dtype)))
+                        group_starts.append((group_idx * ratio).clamp(0, ctx.cos_sin_cache.size(0) - 1))
+                        rows_segment = group_idx
+                        mask_segment = commit_mask
+                    else:
+                        # Pool the groups committed by this forward; a member inside
+                        # the chunk reads the fresh projection, one before the chunk
+                        # start reads its parked copy from the state ring.
+                        member_pos = group_idx.unsqueeze(-1) * ratio + torch.arange(ratio, device=ctx.x.device)
+                        in_chunk = (member_pos >= prev_ctx).unsqueeze(-1)
+                        member_row = (member_pos - prev_ctx).clamp(0, q_len - 1)
+                        if kv_state_flat is not None and score_state_flat is not None:
+                            positions = member_pos.clamp_min(0)
+                            block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.ori_cache_idx)
+                            block_size = layer_cache.swa.size(1)
+                            parked_slot = (
+                                _cache_slots(block_table, seq, positions, block_size)
+                                if block_table is not None
+                                else positions % block_size
+                            )
+                            member_kv = torch.where(in_chunk, kv_seq[member_row], kv_state_flat[parked_slot])
+                            member_score = torch.where(in_chunk, score_seq[member_row], score_state_flat[parked_slot])
+                        else:
+                            member_kv = kv_seq[member_row]
+                            member_score = score_seq[member_row]
+                        # Read old partial-group members before a long chunk wraps
+                        # its new state onto the same ring slots.
+                        pos = prev_ctx + rows
+                        park_mask = ((pos + 1) % ratio != 0) & seq_valid
+                        if has_swa_slot and kv_state_flat is not None and score_state_flat is not None:
+                            slot_seq = swa_slot[token_offset : token_offset + q_len]
+                            park_slot = torch.where(park_mask, slot_seq, -1)
+                            park_kv, park_score = kv_seq, score_seq
+                            if not dsa.is_acl_graph:
+                                park_slot, park_rows = last_ring_writes(
+                                    park_slot, rows, slot_capacity=kv_state_flat.size(0)
+                                )
+                                park_kv, park_score = kv_seq[park_rows], score_seq[park_rows]
+                            scatter_by_slot(kv_state_flat, park_slot, park_kv)
+                            scatter_by_slot(score_state_flat, park_slot, park_score)
+                        gate = member_score.softmax(dim=1)
+                        pooled = (member_kv * gate).sum(dim=1)
+                        # RMSNorm AFTER pooling, BEFORE RoPE.
+                        latent_rows.append(layer.compress_rmsnorm(pooled.to(ctx.x.dtype)))
+                        # Garbage rows (beyond this sequence's commit count) keep a
+                        # valid non-negative rope position; the slot mask keeps them
+                        # unwritten. The lower clamp also catches fully padded rows
+                        # (ctx_len <= 0 -> group_idx = -1), which stay inert via the
+                        # mask but still flow through apply_interleaved_rope.
+                        group_starts.append((group_idx * ratio).clamp(0, ctx.cos_sin_cache.size(0) - 1))
+                        rows_segment = group_idx
+                        mask_segment = commit_mask
+                slot_rows.append(rows_segment)
+                slot_seqs.append(torch.full_like(rows_segment, seq))
+                slot_masks.append(mask_segment)
+                token_offset += q_len
+
+            if latent_rows:
+                latent = torch.cat(latent_rows, dim=0)
+                all_starts = torch.cat(group_starts, dim=0)
+                all_slot_rows = torch.cat(slot_rows, dim=0)
+                all_slot_seqs = torch.cat(slot_seqs, dim=0)
+                all_slot_mask = torch.cat(slot_masks, dim=0)
+                has_latent = True
+
+        if has_latent:
             if layer.indexer is not None and layer.indexer.owns_k:
                 index_k = layer.indexer_key(latent)
                 index_k = apply_interleaved_rope(index_k, all_starts, ctx.cos_sin_cache)
