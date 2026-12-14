@@ -548,12 +548,21 @@ def _grouped_moe_with_selected_experts_impl(
         hidden_states.dtype,
         swiglu_limit,
     )
-    local_mask = (topk_ids >= active_range[0]) & (topk_ids < active_range[1])
-    local_topk_weights = topk_weights * local_mask
+    if start_expert_id == 0 and local_expert_count == expert_num:
+        # The rank owns every expert, so no route is foreign: skip the local
+        # mask, weight multiply, and index abs (5 redundant elementwise ops per
+        # layer, matching grouped_moe_bf16).
+        probs = _unpermute_probs(topk_weights, output)
+        sorted_indices = expanded_row_idx
+    else:
+        local_mask = (topk_ids >= active_range[0]) & (topk_ids < active_range[1])
+        local_topk_weights = topk_weights * local_mask
+        probs = _unpermute_probs(local_topk_weights, output)
+        sorted_indices = expanded_row_idx.abs()
     return moe_token_unpermute(
         permuted_tokens=output,
-        sorted_indices=expanded_row_idx.abs(),
-        probs=_unpermute_probs(local_topk_weights, output),
+        sorted_indices=sorted_indices,
+        probs=probs,
     )
 
 
