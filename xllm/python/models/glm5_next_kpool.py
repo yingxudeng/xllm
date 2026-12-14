@@ -308,6 +308,26 @@ def append_causal_tail(
     return torch.gather(combined, dim=-1, index=pack_order)
 
 
+_TRITON_KPOOL_READ = None
+_TRITON_KPOOL_READ_CHECKED = False
+
+
+def _get_triton_kpool_read():
+    global _TRITON_KPOOL_READ, _TRITON_KPOOL_READ_CHECKED
+    if not _TRITON_KPOOL_READ_CHECKED:
+        try:
+            from xllm.python.kernels_npu.triton.kpool_read_pools import (
+                supports_triton_kpool_read_pools,
+                triton_kpool_read_pools,
+            )
+
+            _TRITON_KPOOL_READ = (supports_triton_kpool_read_pools, triton_kpool_read_pools)
+        except Exception:
+            _TRITON_KPOOL_READ = None
+        _TRITON_KPOOL_READ_CHECKED = True
+    return _TRITON_KPOOL_READ
+
+
 def read_pools(pool_cache: torch.Tensor, block_table: torch.Tensor, kv_lens: torch.Tensor, n_pools: int, rate: int):
     """Direct read of the pool cache -> ``(pool_keys [B,P,D], pool_indices [B,P,rate] int64,
     pool_valid [B,P] bool)``.
@@ -316,6 +336,12 @@ def read_pools(pool_cache: torch.Tensor, block_table: torch.Tensor, kv_lens: tor
     the -1 mask of ``pool_indices`` reuses the old ``slot_valid`` semantics
     (``4p+s >= kv_len[b]`` -> set to -1, per sequence).
     """
+    if pool_cache.device.type == "npu":
+        triton_ops = _get_triton_kpool_read()
+        if triton_ops is not None:
+            supports_fn, kernel_fn = triton_ops
+            if supports_fn(pool_cache, block_table, kv_lens, n_pools, rate):
+                return kernel_fn(pool_cache, block_table, kv_lens, n_pools, rate)
     pool_bs = pool_cache.shape[1]
     head_dim = pool_cache.shape[-1]
     device = pool_cache.device
