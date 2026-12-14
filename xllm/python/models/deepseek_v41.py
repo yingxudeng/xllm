@@ -1171,6 +1171,17 @@ def dequant_fp8_block(
             f"{expected_shape} for weight [{out_dim}, {in_dim}] with block {block_size}"
         )
     scale = ue8m0_to_scale(scale_u8)
+    if weight_e4m3.device.type == "npu":
+        try:
+            from xllm.python.kernels_npu.triton.fp8_weight_dequant import (
+                supports_triton_dequant_fp8_block,
+                triton_dequant_fp8_block,
+            )
+        except Exception:
+            supports_triton_dequant_fp8_block = None
+            triton_dequant_fp8_block = None
+        if supports_triton_dequant_fp8_block is not None and supports_triton_dequant_fp8_block(weight_e4m3, scale):
+            return triton_dequant_fp8_block(weight_e4m3, scale)
     scale = scale.repeat_interleave(block_size, dim=0)
     scale = scale.repeat_interleave(block_size, dim=1)[:out_dim, :in_dim]
     return (_e4m3_to_float(weight_e4m3) * scale).to(torch.bfloat16)
