@@ -215,7 +215,25 @@ class WanI2VTransformer(WanTransformer3DModel):
         pt, ph, pw = self.config.patch_size
         grid = (frames // pt, height // ph, width // pw)
         rotary = self.prepare_rotary(hidden_states) if rotary_emb is None else rotary_emb
-        states = self.patch_embedding(hidden_states).flatten(2).transpose(1, 2)
+        pe = self.patch_embedding
+        if (
+            hidden_states.device.type == "npu"
+            and isinstance(pe, torch.nn.Conv3d)
+            and pe.stride == pe.kernel_size
+            and pe.padding == (0, 0, 0)
+            and pe.dilation == (1, 1, 1)
+            and pe.groups == 1
+        ):
+            bsz, chans, _, _, _ = hidden_states.shape
+            gt, gh, gw = grid
+            patches = (
+                hidden_states.view(bsz, chans, gt, pt, gh, ph, gw, pw)
+                .permute(0, 2, 4, 6, 1, 3, 5, 7)
+                .reshape(bsz, gt * gh * gw, chans * pt * ph * pw)
+            )
+            states = F.linear(patches, pe.weight.reshape(pe.out_channels, -1), pe.bias)
+        else:
+            states = pe(hidden_states).flatten(2).transpose(1, 2)
         live_rows = states.shape[1]
         padding = (-live_rows) % self._sp.size
         if padding:
