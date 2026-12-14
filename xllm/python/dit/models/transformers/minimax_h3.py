@@ -578,6 +578,50 @@ def _forward_block(
         ff_output = projection(dropout(activated))
         return indexed_gated_residual(hidden, modulation_indices, gate_ff, ff_output)
 
+    if (
+        hidden.device.type == "npu"
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and hasattr(block.norm1, "weight")
+        and hasattr(block.norm1, "eps")
+        and hasattr(block.norm2, "weight")
+        and hasattr(block.norm2, "eps")
+    ):
+        from xllm.python.kernels_npu.triton.indexed_adaln import (
+            triton_indexed_gated_res_adaln,
+            triton_indexed_gated_residual,
+            triton_indexed_rms_adaln,
+        )
+
+        attn_input = triton_indexed_rms_adaln(
+            hidden, modulation_indices, scale_attn, shift_attn, block.norm1.weight, block.norm1.eps
+        )
+        if attn_input is None:
+            attn_scale = scale_attn.index_select(0, modulation_indices)
+            attn_shift = shift_attn.index_select(0, modulation_indices)
+            attn_input = block.norm1(hidden) * (1 + attn_scale) + attn_shift
+        attended = _dense_attention(block.attn, attn_input, rotary, sp, live_rows, laser, rainfusion=rainfusion)
+        fused_mid = triton_indexed_gated_res_adaln(
+            hidden,
+            attended,
+            modulation_indices,
+            gate_attn,
+            scale_ff,
+            shift_ff,
+            block.norm2.weight,
+            block.norm2.eps,
+        )
+        if fused_mid is not None:
+            hidden, ff_input = fused_mid
+        else:
+            hidden = hidden + gate_attn.index_select(0, modulation_indices) * attended
+            ff_scale = scale_ff.index_select(0, modulation_indices)
+            ff_shift = shift_ff.index_select(0, modulation_indices)
+            ff_input = block.norm2(hidden) * (1 + ff_scale) + ff_shift
+        ff_out = block.ff(ff_input)
+        fused_out = triton_indexed_gated_residual(hidden, ff_out, modulation_indices, gate_ff)
+        return fused_out if fused_out is not None else hidden + gate_ff.index_select(0, modulation_indices) * ff_out
+
     attn_scale = scale_attn.index_select(0, modulation_indices)
     attn_shift = shift_attn.index_select(0, modulation_indices)
     attn_input = block.norm1(hidden) * (1 + attn_scale) + attn_shift
