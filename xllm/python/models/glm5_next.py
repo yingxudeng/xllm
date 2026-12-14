@@ -658,6 +658,7 @@ class Glm5NextIndexer(nn.Module):
         self.k_norm = nn.LayerNorm(self.head_dim, eps=1e-6)
         self.weights_proj = nn.Linear(cfg.hidden_size, self.n_heads, bias=False)
         self.register_buffer("_wk_weights_weight", None, persistent=False)
+        self.register_buffer("_wk_weights_gate_weight", None, persistent=False)
         self.index_kpool_compress_ape = nn.Parameter(
             torch.zeros(self.index_kpool, self.head_dim, dtype=dtype, device=device)
         )
@@ -674,8 +675,30 @@ class Glm5NextIndexer(nn.Module):
 
     def process_weights_after_loading(self) -> None:
         prev_weight = self._wk_weights_weight
+        prev_gate_weight = self._wk_weights_gate_weight
         self._wk_weights_weight = None
+        self._wk_weights_gate_weight = None
         if self.wk.weight.dtype != self.weights_proj.weight.dtype:
+            return
+        if (
+            self.index_kpool_compress
+            and self.index_kpool_compress_gate.dtype == self.wk.weight.dtype
+            and self.index_kpool_compress_gate.device == self.wk.weight.device
+        ):
+            packed = torch.cat(
+                (
+                    self.wk.weight.detach(),
+                    self.weights_proj.weight.detach(),
+                    self.index_kpool_compress_gate.detach(),
+                ),
+                dim=0,
+            )
+            self._wk_weights_gate_weight = _stable_pack(prev_gate_weight, packed)
+            wk_weights_end = self.head_dim + self.n_heads
+            self._wk_weights_weight = self._wk_weights_gate_weight[:wk_weights_end]
+            self.wk.weight.data = self._wk_weights_gate_weight[: self.head_dim]
+            self.weights_proj.weight.data = self._wk_weights_gate_weight[self.head_dim : wk_weights_end]
+            self.index_kpool_compress_gate.data = self._wk_weights_gate_weight[wk_weights_end:]
             return
         packed = torch.cat((self.wk.weight.detach(), self.weights_proj.weight.detach()), dim=0)
         self._wk_weights_weight = _stable_pack(prev_weight, packed)
@@ -687,6 +710,15 @@ class Glm5NextIndexer(nn.Module):
             return self.wk(hidden_states), self.weights_proj(hidden_states.to(self.weights_proj.weight.dtype))
         projected = F.linear(hidden_states, self._wk_weights_weight)
         return projected.split((self.head_dim, self.n_heads), dim=-1)
+
+    def _project_key_weights_and_gate(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self._wk_weights_gate_weight is None:
+            key, weights = self._project_key_weights(hidden_states)
+            return key, weights, F.linear(hidden_states, self.index_kpool_compress_gate)
+        projected = F.linear(hidden_states, self._wk_weights_gate_weight)
+        return projected.split((self.head_dim, self.n_heads, self.head_dim), dim=-1)
 
     def get_pooled_states(self, packed_states: torch.Tensor, key_valid: torch.Tensor):
         pool_keys, pool_indices, pool_valid = _kpool_pooled_states(
@@ -1023,9 +1055,9 @@ class Glm5NextIndexer(nn.Module):
             cache[_KPOOL_LAYOUT_CACHE_KEY] = q_lens
         kpool_block_table = ctx.block_table
         kpool_kv_lens = ctx.actual_seq_kv.reshape(-1)
-        key, weights = self._project_key_weights(hidden_states)
         if self.index_kpool_compress:
-            raw_k, gate_scores = self.get_kpool_states(hidden_states, key)
+            key, weights, gate_scores = self._project_key_weights_and_gate(hidden_states)
+            raw_k = self.k_norm(key)
             if uses_compressed_tail:
                 if kpool is None or kpool.tail_read_indices is None or kpool.tail_write_indices is None:
                     raise RuntimeError("compressed kPool requires linear-state read/write indices")
@@ -1086,6 +1118,7 @@ class Glm5NextIndexer(nn.Module):
                     dim=-1,
                 )
         else:
+            key, weights = self._project_key_weights(hidden_states)
             pool_cache = None
             # The non-compressed cache stores one raw K per token. This is the
             # original small-operator path (index_kpool=1), so no gate/valid
