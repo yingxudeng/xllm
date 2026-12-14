@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstdint>
 
 #include "core/framework/sampling/sampler.h"
+#include "core/platform/device.h"
 #include "tests/core/framework/sampling/sampling_test_utils.h"
 
 namespace xllm {
@@ -225,5 +226,122 @@ TEST(RejectionSamplerTest, Random) {
                               /*rtol=*/1e-2,
                               /*atol=*/1e-2));
 }
+
+#if defined(USE_NPU)
+TEST(RejectionSamplerTest, NpuFusedGreedyMatchesCpuAcrossDtypesAndWidths) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "NPU device unavailable";
+  }
+  Device npu_device(0);
+  npu_device.set_device();
+  const torch::Device device = npu_device.unwrap();
+  torch::manual_seed(2026);
+  const auto cpu = torch::Device(torch::kCPU);
+
+  for (const auto dtype :
+       {torch::kFloat32, torch::kFloat16, torch::kBFloat16}) {
+    for (const int64_t draft_width : {1, 3, 7}) {
+      for (const int64_t vocab_size : {7, 4097, 65536}) {
+        const int64_t batch_size = (vocab_size == 65536) ? 4 : 8;
+        const auto target_cpu =
+            torch::randn({batch_size, draft_width + 1, vocab_size},
+                         torch::kFloat32)
+                .to(dtype);
+        const auto ids_cpu = torch::randint(
+            0, vocab_size, {batch_size, draft_width}, torch::kInt64);
+
+        const auto npu_params =
+            make_rejection_params(torch::zeros({batch_size}, torch::kBool));
+        const auto cpu_params =
+            make_rejection_params(torch::zeros({batch_size}, torch::kBool));
+
+        const auto npu_out =
+            rejection_sample(npu_params,
+                             ids_cpu.to(device),
+                             torch::Tensor(),
+                             flatten_rows(target_cpu.to(device)));
+        const auto cpu_out =
+            rejection_sample(cpu_params,
+                             ids_cpu,
+                             torch::Tensor(),
+                             flatten_rows(target_cpu.to(torch::kFloat32)));
+        EXPECT_TRUE(
+            torch::equal(npu_out.next_tokens.to(cpu), cpu_out.next_tokens))
+            << "dtype=" << dtype << " K=" << draft_width << " V=" << vocab_size;
+      }
+    }
+  }
+}
+
+TEST(RejectionSamplerTest, NpuFusedMixedNaNAndStatisticalParity) {
+  if (Platform::device_count() == 0) {
+    GTEST_SKIP() << "NPU device unavailable";
+  }
+  Device npu_device(0);
+  npu_device.set_device();
+  const torch::Device device = npu_device.unwrap();
+  torch::manual_seed(77);
+  const auto opts =
+      torch::TensorOptions().dtype(torch::kFloat32).device(device);
+
+  // 1) Mixed batch (row 0 greedy, row 1 random) + NaN / -inf edge rows.
+  {
+    const auto do_sample =
+        torch::tensor({false, true}, opts.dtype(torch::kBool));
+    const auto params = make_rejection_params(do_sample);
+    auto target_logits = torch::full({2, 2, 8}, -1e9f, opts);
+    target_logits[0][0][3] = 5.0f;
+    target_logits[0][1][6] = 5.0f;
+    target_logits[1][0][4] = 10.0f;
+    target_logits[1][1][5] = 10.0f;
+    target_logits[0][0][0] = std::numeric_limits<float>::quiet_NaN();
+    const auto draft_ids =
+        torch::tensor({{3}, {99}}, opts.dtype(torch::kInt64));
+    const auto out = rejection_sample(
+        params, draft_ids, torch::Tensor(), flatten_rows(target_logits));
+    const auto cpu_toks = out.next_tokens.to(torch::kCPU);
+    EXPECT_EQ(cpu_toks[0][0].item<int64_t>(), 3);
+    EXPECT_EQ(cpu_toks[0][1].item<int64_t>(), 6);
+    EXPECT_EQ(cpu_toks[1][0].item<int64_t>(), 4);
+    EXPECT_EQ(cpu_toks[1][1].item<int64_t>(), -1);
+  }
+
+  // 2) Single-step random_sample & speculative rejection statistical parity.
+  const int64_t vocab_size = 64;
+  const int64_t num_samples = 120000;
+  auto target_logits_1d = torch::randn({vocab_size}, opts);
+  auto target_prob = target_logits_1d.softmax(/*dim=*/-1);
+
+  auto rand_params =
+      make_rejection_params(torch::ones({num_samples}, torch::kBool));
+  auto single_logits =
+      target_logits_1d.unsqueeze(0).expand({num_samples, -1}).contiguous();
+  auto single_tokens = gumbel_sample(rand_params, single_logits);
+  auto single_hist = single_tokens.to(torch::kCPU)
+                         .bincount(/*weights=*/torch::nullopt, vocab_size)
+                         .to(torch::kFloat32) /
+                     static_cast<float>(num_samples);
+  EXPECT_TRUE(torch::allclose(
+      target_prob.to(torch::kCPU), single_hist, /*rtol=*/2e-2, /*atol=*/1e-2));
+
+  auto draft_logits = torch::randn({num_samples, 1, vocab_size}, opts);
+  // Rejection sampling recovers target_prob when draft_ids ~
+  // softmax(draft_logits).
+  auto draft_ids =
+      gumbel_sample(draft_logits.reshape({num_samples, vocab_size}))
+          .reshape({num_samples, 1});
+  auto target_logits =
+      target_logits_1d.reshape({1, 1, vocab_size}).repeat({num_samples, 2, 1});
+  auto rej_out = rejection_sample(
+      rand_params, draft_ids, draft_logits, flatten_rows(target_logits));
+  auto first_toks = rej_out.next_tokens.select(/*dim=*/1, /*index=*/0);
+  auto rej_hist = first_toks.to(torch::kCPU)
+                      .bincount(/*weights=*/torch::nullopt, vocab_size)
+                      .to(torch::kFloat32) /
+                  static_cast<float>(num_samples);
+  EXPECT_TRUE(torch::allclose(
+      target_prob.to(torch::kCPU), rej_hist, /*rtol=*/2e-2, /*atol=*/1e-2));
+}
+#endif
 
 }  // namespace xllm

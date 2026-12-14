@@ -19,4 +19,5 @@ cc_library(
     :kernels
     $<$<BOOL:${USE_NPU}>:xllm_ops>
     $<$<BOOL:${USE_NPU}>:tilelang_kernels>
+    $<$<BOOL:${USE_NPU}>:npu_sampling_kernels>
 )

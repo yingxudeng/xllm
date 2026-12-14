@@ -26,6 +26,10 @@ limitations under the License.
 #include "core/framework/sampling/logits_processor.h"
 #include "core/framework/sampling/sampler.h"
 #if defined(USE_NPU)
+#include <cstdlib>
+#include <cstring>
+
+#include "core/kernels/npu/sampling.h"
 #include "core/kernels/npu/tilelang/tilelang_ops_api.h"
 #endif
 
@@ -295,6 +299,28 @@ SampleOutput rejection_sample(const SamplingParameters& params,
                               torch::Tensor target_logits) {
   const auto [grouped_logits, raw_logprobs] =
       prepare_target_logits(params, draft_token_ids, target_logits);
+  const int64_t draft_width = draft_token_ids.size(/*dim=*/1);
+#if defined(USE_NPU)
+  const char* fused_env = std::getenv("XLLM_NPU_FUSED_REJECTION_SAMPLE");
+  const bool fused_enabled =
+      fused_env == nullptr || std::strcmp(fused_env, "0") != 0;
+  if (fused_enabled && draft_width > 0 && !params.seeds().defined() &&
+      grouped_logits.device().type() == torch::kPrivateUse1) {
+    auto flat_logits =
+        grouped_logits.reshape({-1, grouped_logits.size(/*dim=*/-1)});
+    auto next_tokens = kernel::npu::rejection_sample(
+        flat_logits,
+        draft_token_ids,
+        draft_logits,
+        params.sampling_mode(),
+        params.sampling_mode() == SamplingMode::MIXED
+            ? (params.do_sample().device() == grouped_logits.device()
+                   ? params.do_sample()
+                   : params.do_sample().to(grouped_logits.device()))
+            : torch::Tensor());
+    return build_sample_output(params, std::move(next_tokens), raw_logprobs);
+  }
+#endif
   if (params.sampling_mode() == SamplingMode::GREEDY) {
     return build_sample_output(
         params,
@@ -302,7 +328,6 @@ SampleOutput rejection_sample(const SamplingParameters& params,
                                 grouped_logits.argmax(/*dim=*/-1)),
         raw_logprobs);
   }
-  const int64_t draft_width = draft_token_ids.size(/*dim=*/1);
   if (draft_width == 0 || params.seeds().defined()) {
     // Sampling at logical token offsets keeps seeded output independent of
     // batch position and the number of accepted drafts.

@@ -20,6 +20,7 @@ cc_library(
     Threads::Threads
     torch
     $<$<BOOL:${USE_NPU}>:torch_npu>
+    $<$<BOOL:${USE_NPU}>:npu_sampling_kernels>
     :common
     :config
     :util

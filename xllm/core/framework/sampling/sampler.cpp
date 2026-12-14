@@ -26,6 +26,11 @@ limitations under the License.
 
 #if defined(USE_NPU)
 #include <torch_npu/csrc/aten/NPUGeneratorImpl.h>
+
+#include <cstdlib>
+#include <cstring>
+
+#include "core/kernels/npu/sampling.h"
 #endif
 
 #include "core/framework/config/model_config.h"
@@ -123,6 +128,20 @@ torch::Tensor gumbel_noise(const SamplingParameters& params,
 
 torch::Tensor gumbel_sample(const SamplingParameters& params,
                             const torch::Tensor& logits) {
+#if defined(USE_NPU)
+  const char* fused_env = std::getenv("XLLM_NPU_FUSED_RANDOM_SAMPLE");
+  const bool fused_enabled =
+      fused_env == nullptr || std::strcmp(fused_env, "0") != 0;
+  if (fused_enabled && !params.seeds().defined() && logits.dim() == 2 &&
+      logits.device().type() == torch::kPrivateUse1) {
+    const auto do_sample = params.sampling_mode() == SamplingMode::MIXED
+                               ? (params.do_sample().device() == logits.device()
+                                      ? params.do_sample()
+                                      : params.do_sample().to(logits.device()))
+                               : torch::Tensor();
+    return kernel::npu::random_sample(logits, do_sample);
+  }
+#endif
   auto noise = gumbel_noise(params, logits.sizes(), logits.device());
   return torch::sub_out(noise, logits, noise).argmax(/*dim=*/-1);
 }
