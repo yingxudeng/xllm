@@ -154,6 +154,7 @@ class DsaAttentionBackend(AttentionBackend):
         self.dtype = dtype
         self._kv_caches: list[LayerCache] = []
         self._max_swa_kv_len = max_swa_kv_len
+        self._prefill_pa_nd_plan_cache: dict[tuple[object, ...], _PrefillPaNdPlan] = {}
 
     # -- AttentionBackend interface -----------------------------------------
 
@@ -192,6 +193,7 @@ class DsaAttentionBackend(AttentionBackend):
         *,
         graph_mode: bool = False,
     ) -> None:
+        self._prefill_pa_nd_plan_cache.clear()
         if graph_mode:
             metadata.dsa_graph_mode = True
 
@@ -209,6 +211,7 @@ class DsaAttentionBackend(AttentionBackend):
         tables.  Keeping reset separate from :meth:`prepare` preserves the
         required attach-then-build ordering for compressed positions.
         """
+        self._prefill_pa_nd_plan_cache.clear()
         metadata.dsa_metadata = None
         metadata.dsa_positions = None
         metadata.dsa_cos_sin = None
@@ -580,6 +583,7 @@ class DsaAttentionBackend(AttentionBackend):
                 ori_block_table,
                 self.sliding_window,
                 cp_ctx.local_kv_cu_seq_lens if cp_ctx is not None else None,
+                plan_cache=self._prefill_pa_nd_plan_cache,
             )
         else:
             if ori_kv is not None and ori_slot is not None:
@@ -798,31 +802,30 @@ class DsaAttentionBackend(AttentionBackend):
 # ---------------------------------------------------------------------------
 
 
-def _build_prefill_pa_nd_kv(
-    kv: torch.Tensor,
+@dataclass(frozen=True)
+class _PrefillPaNdPlan:
+    batch_size: int
+    total_blocks: int
+    req_copies: tuple[tuple[int, int, int, int, int], ...]
+    table: torch.Tensor | None
+    src_map: torch.Tensor | None
+
+
+def _build_prefill_pa_nd_plan(
     cu_seqlens: torch.Tensor,
-    block_table_hint: torch.Tensor | None,
+    hint_cols: int,
     block_size: int,
-    cu_seqlens_dst: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Python port of C++ build_prefill_pa_nd_kv (deepseek_sparse_attention.cpp:272-368).
-
-    Builds a temporary PA_ND format KV cache from the current forward's kv
-    tensor, for full prefill attention (no paged cache needed).
-    """
-    if cu_seqlens.numel() <= 1:
-        return torch.empty(0), torch.empty(0)
-
+    cu_seqlens_dst: torch.Tensor | None,
+    device: torch.device,
+) -> _PrefillPaNdPlan:
     batch_size = cu_seqlens.numel() - 1
-    cu_cpu = cu_seqlens.to(torch.device("cpu")).to(torch.int64)
-    cu = cu_cpu.tolist()
+    cu = cu_seqlens.to(torch.device("cpu")).to(torch.int64).tolist()
 
     dst_cu = None
     if cu_seqlens_dst is not None and cu_seqlens_dst.numel() == batch_size + 1:
         dst_cu = cu_seqlens_dst.to(torch.device("cpu")).to(torch.int64).tolist()
 
-    # Compute per-request lengths and block counts.
-    dst_lens = []
+    dst_lens: list[int] = []
     total_blocks = 0
     max_blocks_per_req = 0
     for i in range(batch_size):
@@ -833,24 +836,13 @@ def _build_prefill_pa_nd_kv(
         max_blocks_per_req = max(max_blocks_per_req, blocks)
 
     if total_blocks <= 0:
-        return torch.empty(0), torch.empty(0)
+        return _PrefillPaNdPlan(batch_size=batch_size, total_blocks=0, req_copies=(), table=None, src_map=None)
 
-    table_cols = max(
-        block_table_hint.size(1) if block_table_hint is not None and block_table_hint.dim() > 1 else 0,
-        max_blocks_per_req,
-    )
-
-    # Block 0 is zero-filled padding block; real blocks are 1-based.
-    packed_kv = torch.zeros(
-        total_blocks + 1,
-        block_size,
-        kv.size(1),
-        kv.size(2),
-        dtype=kv.dtype,
-        device=kv.device,
-    )
-
+    table_cols = max(hint_cols, max_blocks_per_req)
     table_data = [0] * (batch_size * table_cols)
+    use_src_map = device.type == "npu" and batch_size >= 2
+    src_map_data = [-1] * ((total_blocks + 1) * block_size) if use_src_map else None
+    req_copies: list[tuple[int, int, int, int, int]] = []
     next_block = 1
     for req in range(batch_size):
         q_start = cu[req]
@@ -861,13 +853,101 @@ def _build_prefill_pa_nd_kv(
         for j in range(blocks):
             table_data[req * table_cols + j] = next_block + j
         copy_len = min(q_len, cu[req + 1] - q_start)
-        if copy_len > 0:
-            target = packed_kv[next_block : next_block + blocks].view(blocks * block_size, kv.size(1), kv.size(2))
-            target[q_len - copy_len : q_len].copy_(kv[q_start : q_start + copy_len])
+        req_copies.append((next_block, blocks, q_start, q_len, copy_len))
+        if src_map_data is not None and copy_len > 0:
+            dst_offset = next_block * block_size + (q_len - copy_len)
+            src_map_data[dst_offset : dst_offset + copy_len] = range(q_start, q_start + copy_len)
         next_block += blocks
 
-    table = torch.tensor(table_data, dtype=torch.int32, device=kv.device).view(batch_size, table_cols)
-    return packed_kv, table
+    table = torch.tensor(table_data, dtype=torch.int32, device=device).view(batch_size, table_cols)
+    src_map = torch.tensor(src_map_data, dtype=torch.int32, device=device) if src_map_data is not None else None
+    return _PrefillPaNdPlan(
+        batch_size=batch_size,
+        total_blocks=total_blocks,
+        req_copies=tuple(req_copies),
+        table=table,
+        src_map=src_map,
+    )
+
+
+def _build_prefill_pa_nd_kv(
+    kv: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    block_table_hint: torch.Tensor | None,
+    block_size: int,
+    cu_seqlens_dst: torch.Tensor | None = None,
+    *,
+    plan_cache: dict[tuple[object, ...], _PrefillPaNdPlan] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Python port of C++ build_prefill_pa_nd_kv (deepseek_sparse_attention.cpp:272-368).
+
+    Builds a temporary PA_ND format KV cache from the current forward's kv
+    tensor, for full prefill attention (no paged cache needed).
+    """
+    if cu_seqlens.numel() <= 1:
+        return torch.empty(0), torch.empty(0)
+
+    hint_cols = block_table_hint.size(1) if block_table_hint is not None and block_table_hint.dim() > 1 else 0
+    cache_key: tuple[object, ...] | None = None
+    plan: _PrefillPaNdPlan | None = None
+    if plan_cache is not None:
+        cache_key = (
+            id(cu_seqlens),
+            cu_seqlens._version,
+            id(cu_seqlens_dst) if cu_seqlens_dst is not None else 0,
+            cu_seqlens_dst._version if cu_seqlens_dst is not None else -1,
+            hint_cols,
+            block_size,
+            kv.device,
+        )
+        plan = plan_cache.get(cache_key)
+    if plan is None:
+        plan = _build_prefill_pa_nd_plan(cu_seqlens, hint_cols, block_size, cu_seqlens_dst, kv.device)
+        if plan_cache is not None and cache_key is not None:
+            plan_cache[cache_key] = plan
+
+    if plan.total_blocks <= 0 or plan.table is None:
+        return torch.empty(0), torch.empty(0)
+
+    if kv.device.type == "npu" and plan.batch_size >= 2 and plan.src_map is not None:
+        try:
+            from xllm.python.kernels_npu.triton.csa_prefill_pack import (
+                supports_triton_pack_prefill_pa_nd_kv,
+                triton_pack_prefill_pa_nd_kv,
+            )
+
+            if supports_triton_pack_prefill_pa_nd_kv(kv, plan.src_map):
+                packed_kv = triton_pack_prefill_pa_nd_kv(kv, plan.src_map, plan.total_blocks, block_size)
+                return packed_kv, plan.table
+        except Exception:
+            pass
+
+    # Block 0 is zero-filled padding block; real blocks are 1-based.
+    # Allocate uninitialized and zero only block 0 plus unwritten padding slices
+    # to avoid writing the full KV buffer twice.
+    packed_kv = torch.empty(
+        plan.total_blocks + 1,
+        block_size,
+        kv.size(1),
+        kv.size(2),
+        dtype=kv.dtype,
+        device=kv.device,
+    )
+    packed_kv[0].zero_()
+    for start_blk, blocks, q_start, q_len, copy_len in plan.req_copies:
+        cap = blocks * block_size
+        target = packed_kv[start_blk : start_blk + blocks].view(cap, kv.size(1), kv.size(2))
+        if copy_len > 0:
+            head_pad = q_len - copy_len
+            if head_pad > 0:
+                target[:head_pad].zero_()
+            target[head_pad:q_len].copy_(kv[q_start : q_start + copy_len])
+            if q_len < cap:
+                target[q_len:].zero_()
+        else:
+            target.zero_()
+
+    return packed_kv, plan.table
 
 
 def _get_layer_cache_tensor(
