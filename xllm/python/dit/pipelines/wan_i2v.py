@@ -194,8 +194,14 @@ class WanI2VPipeline:
         video = pipeline.vae.decode(latents * std + mean, return_dict=False)[0]
         if not self._is_driver:
             return [], []
-        video = video.float().mul_(0.5).add_(0.5).clamp_(0, 1).mul_(255).to(torch.uint8)
         # The native video encoder consumes B,F,C,H,W RGB8 tensors.
+        if video.device.type == "npu":
+            from xllm.python.kernels_npu.triton.dit_video_rgb8 import triton_video_bcfhw_to_bfchw_rgb8
+
+            rgb8 = triton_video_bcfhw_to_bfchw_rgb8(video)
+            if rgb8 is not None:
+                return [rgb8], []
+        video = video.float().mul_(0.5).add_(0.5).clamp_(0, 1).mul_(255).to(torch.uint8)
         return [video.permute(0, 2, 1, 3, 4).contiguous()], []
 
     def _begin_cache_request(self, generation: Mapping[str, Any], steps: int, do_cfg: bool) -> None:
