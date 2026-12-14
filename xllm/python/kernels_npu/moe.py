@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import torch_npu
 from xllm_kernel.ops.gemm import grouped_matmul, grouped_matmul_out, has_grouped_matmul_out, pack_fractal_nz
@@ -388,8 +390,7 @@ def _group_gemm(
     return outputs[0]
 
 
-@torch.library.custom_op("xllm_python::grouped_moe_bf16", mutates_args=())
-def grouped_moe_bf16(
+def grouped_moe_bf16_staged(
     hidden_states: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -400,7 +401,11 @@ def grouped_moe_bf16(
     num_experts_per_rank: int,
     swiglu_limit: float = 0.0,
     router_weight_before_down: bool = False,
+    *,
+    before_gmm2: Callable[[], None] | None = None,
+    before_combine: Callable[[], None] | None = None,
 ) -> torch.Tensor:
+    """Run BF16 experts, exposing launch milestones for auxiliary stream overlap."""
     if router_weight_before_down and hidden_states.shape[0] == 0:
         return torch.empty_like(hidden_states, dtype=torch.float32)
     active_expert_range = [start_expert_id, start_expert_id + num_experts_per_rank]
@@ -454,6 +459,8 @@ def grouped_moe_bf16(
         from xllm.python import kernels as _kernels
 
         activated = _kernels.silu_and_mul(gate_up)
+    if before_gmm2 is not None:
+        before_gmm2()
     expert_output = _group_gemm(
         x=activated,
         weight=w2,
@@ -465,6 +472,8 @@ def grouped_moe_bf16(
         group_list_type=1,
         output_dtype=hidden_states.dtype,
     )
+    if before_combine is not None:
+        before_combine()
     if router_weight_before_down:
         # Grouped GEMM leaves padding uninitialized; clear it before unpermute to avoid NaNs.
         valid = torch.arange(expert_output.shape[0], device=expert_output.device) < group_list.sum()
@@ -480,13 +489,46 @@ def grouped_moe_bf16(
         probs = _unpermute_probs(topk_weights, expert_output)
         sorted_indices = expanded_row_idx
     else:
-        local_expert_mask = (topk_ids >= active_expert_range[0]) & (topk_ids < active_expert_range[1])
-        probs = _unpermute_probs(topk_weights * local_expert_mask, expert_output)
-        sorted_indices = expanded_row_idx.abs()
+        # Mode 3 consumes the gather map unchanged and skips -1 foreign routes,
+        # avoiding five elementwise mask/abs ops per layer on EP ranks.
+        return moe_finalize_routing(
+            expert_output.view(topk_ids.shape[1], hidden_states.shape[0], hidden_states.shape[1]),
+            None,
+            _unpermute_probs(topk_weights, expert_output),
+            expanded_row_idx,
+            drop_pad_mode=3,
+        )
     return moe_token_unpermute(
         permuted_tokens=expert_output,
         sorted_indices=sorted_indices,
         probs=probs,
+    )
+
+
+@torch.library.custom_op("xllm_python::grouped_moe_bf16", mutates_args=())
+def grouped_moe_bf16(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    num_total_experts: int,
+    start_expert_id: int,
+    num_experts_per_rank: int,
+    swiglu_limit: float = 0.0,
+    router_weight_before_down: bool = False,
+) -> torch.Tensor:
+    return grouped_moe_bf16_staged(
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        w13,
+        w2,
+        num_total_experts,
+        start_expert_id,
+        num_experts_per_rank,
+        swiglu_limit=swiglu_limit,
+        router_weight_before_down=router_weight_before_down,
     )
 
 
@@ -1297,6 +1339,8 @@ __all__ = [
     "supports_cutlass_moe",
     "prepare_grouped_moe_weights",
     "grouped_moe",
+    "grouped_moe_bf16",
+    "grouped_moe_bf16_staged",
     "grouped_moe_with_routing",
     "moe_finalize_routing",
     "moe_gate_routing",

@@ -19,16 +19,84 @@ from __future__ import annotations
 import torch
 import torch_npu
 from xllm_kernel.ops.positional_encoding import (
+    SPLIT_QKV_RMSNORM_MROPE_OPERATION as _SPLIT_QKV_RMSNORM_MROPE_OP,
+)
+from xllm_kernel.ops.positional_encoding import (
     apply_qk_rotary,
     apply_rotary_embedding,
-    build_split_qkv_rmsnorm_mrope_gather_pattern,
     fused_qk_norm_rope,
-    has_split_qkv_rmsnorm_mrope_specialization,
     mrope,
-    split_qkv_rmsnorm_mrope,
     vision_rotary_mul,
 )
+from xllm_kernel.ops.positional_encoding import (
+    build_split_qkv_rmsnorm_mrope_gather_pattern as _kernel_build_split_qkv_rmsnorm_mrope_gather_pattern,
+)
+from xllm_kernel.ops.positional_encoding import (
+    has_split_qkv_rmsnorm_mrope_specialization as _kernel_has_split_qkv_rmsnorm_mrope_specialization,
+)
 from xllm_kernel.ops.positional_encoding import inplace_partial_rotary_mul as _partial_rotary_mul
+from xllm_kernel.ops.positional_encoding import (
+    prepare_split_qkv_rmsnorm_mrope as _kernel_prepare_split_qkv_rmsnorm_mrope,
+)
+from xllm_kernel.ops.positional_encoding import (
+    split_qkv_rmsnorm_mrope as _kernel_split_qkv_rmsnorm_mrope,
+)
+
+
+def _has_aot_split_qkv_rmsnorm_mrope(num_q_heads: int, num_kv_heads: int, head_size: int) -> bool:
+    op = getattr(torch.ops.xllm_ops, "has_split_qkv_rmsnorm_mrope_specialization", None)
+    return op is not None and bool(op(num_q_heads, num_kv_heads, head_size))
+
+
+def has_split_qkv_rmsnorm_mrope_specialization(num_q_heads: int, num_kv_heads: int, head_size: int) -> bool:
+    """Return whether either JIT xllm-kernel or AOT xllm_ops provides the specialization."""
+    return _kernel_has_split_qkv_rmsnorm_mrope_specialization(
+        num_q_heads, num_kv_heads, head_size
+    ) or _has_aot_split_qkv_rmsnorm_mrope(num_q_heads, num_kv_heads, head_size)
+
+
+def prepare_split_qkv_rmsnorm_mrope(num_q_heads: int, num_kv_heads: int, head_size: int) -> None:
+    """Prepare JIT mRoPE specialization when active; AOT xllm_ops needs no warmup."""
+    if _kernel_has_split_qkv_rmsnorm_mrope_specialization(num_q_heads, num_kv_heads, head_size):
+        _kernel_prepare_split_qkv_rmsnorm_mrope(num_q_heads, num_kv_heads, head_size)
+
+
+def build_split_qkv_rmsnorm_mrope_gather_pattern(
+    rope_dim: int,
+    mrope_section: list[int],
+    is_interleaved: bool,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build the gather pattern matching whichever split-QKV mRoPE backend is active."""
+    if _SPLIT_QKV_RMSNORM_MROPE_OP.prepared is not None:
+        return _kernel_build_split_qkv_rmsnorm_mrope_gather_pattern(rope_dim, mrope_section, is_interleaved, device)
+    op = getattr(torch.ops.xllm_ops, "build_split_qkv_rmsnorm_mrope_gather_pattern", None)
+    if op is not None:
+        return op(rope_dim, mrope_section, is_interleaved, device)
+    return _kernel_build_split_qkv_rmsnorm_mrope_gather_pattern(rope_dim, mrope_section, is_interleaved, device)
+
+
+def split_qkv_rmsnorm_mrope(
+    qkvg: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    gather_pattern: torch.Tensor,
+    eps: float,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run fused split-QKV RMSNorm + partial mRoPE via xllm-kernel JIT or AOT xllm_ops."""
+    if _kernel_has_split_qkv_rmsnorm_mrope_specialization(num_q_heads, num_kv_heads, head_size):
+        return _kernel_split_qkv_rmsnorm_mrope(
+            qkvg, q_weight, k_weight, cos_sin, gather_pattern, eps, num_q_heads, num_kv_heads, head_size
+        )
+    if _has_aot_split_qkv_rmsnorm_mrope(num_q_heads, num_kv_heads, head_size):
+        return torch.ops.xllm_ops.split_qkv_rmsnorm_mrope(
+            qkvg, q_weight, k_weight, cos_sin, gather_pattern, eps, num_q_heads, num_kv_heads, head_size
+        )
+    raise ValueError("unsupported fused QKV mRoPE head configuration")
 
 
 def has_fused_qk_rotary(head_dim: int, dtype: torch.dtype, device: torch.device) -> bool:
@@ -109,6 +177,7 @@ __all__ = [
     "interleaved_rotary_embedding",
     "mrope",
     "npu_inplace_partial_rotary_mul",
+    "prepare_split_qkv_rmsnorm_mrope",
     "split_qkv_rmsnorm_mrope",
     "vision_rotary_mul",
 ]

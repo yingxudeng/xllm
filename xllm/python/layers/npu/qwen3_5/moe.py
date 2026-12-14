@@ -16,16 +16,19 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from xllm.python import distributed, kernels
-from xllm.python.layers.moe_parallel import dp_gather_tokens, reduce_and_scatter
+from xllm.python.layers.moe_parallel import dp_gather_tokens, reduce_and_scatter, shared_expert_stream
 from xllm.python.layers.npu.mega_moe_metadata import MegaMoeMetadata
 from xllm.python.layers.qwen3_5.common import Qwen3_5MoEConfig
 from xllm.python.layers.qwen3_5.moe import Qwen3_5SparseMoEBlockBase
 from xllm.python.model_executor.forward_context import get_execution_context
+from xllm.python.model_loader import ParallelLoadContext, ScopedWeightLoader
 
 
 def _pad_token_rows(tensor: torch.Tensor, token_capacity: int) -> torch.Tensor:
@@ -35,6 +38,57 @@ def _pad_token_rows(tensor: torch.Tensor, token_capacity: int) -> torch.Tensor:
     if token_count == token_capacity:
         return tensor.contiguous()
     return F.pad(tensor, (0, 0, 0, token_capacity - token_count))
+
+
+class _SharedExpertExecution:
+    """Launch shared Cube/Vector phases alongside complementary routed work."""
+
+    def __init__(self, block: NpuQwen3_5SparseMoEBlock, hidden: torch.Tensor) -> None:
+        self._block = block
+        self._hidden = hidden
+        self._stream = cast(torch.npu.Stream, block._shared_stream)
+        self._gate_up: torch.Tensor | None = None
+        self._activated: torch.Tensor | None = None
+        self._output: torch.Tensor | None = None
+        self._gate: torch.Tensor | None = None
+
+    def gate_up(self) -> None:
+        current = torch.npu.current_stream(self._hidden.device)
+        stream = self._stream
+        stream.wait_stream(current)
+        self._hidden.record_stream(stream)
+        with torch.npu.stream(stream):
+            self._gate = self._block.shared_expert_gate(self._hidden)
+            self._gate_up = self._block.shared_expert.forward_gate_up(self._hidden)
+
+    def activate(self) -> None:
+        current = torch.npu.current_stream(self._hidden.device)
+        stream = self._stream
+        # Start shared Vector work at routed GMM2, after routed activation.
+        stream.wait_stream(current)
+        with torch.npu.stream(stream):
+            self._activated = self._block.shared_expert.forward_activation(cast(torch.Tensor, self._gate_up))
+            self._gate = torch.sigmoid(cast(torch.Tensor, self._gate))
+
+    def down(self) -> None:
+        current = torch.npu.current_stream(self._hidden.device)
+        stream = self._stream
+        # Keep shared Cube work behind routed GMM2 so it overlaps combine.
+        stream.wait_stream(current)
+        with torch.npu.stream(stream):
+            self._output = self._block.shared_expert.forward_down(cast(torch.Tensor, self._activated))
+
+    def finish(self) -> torch.Tensor:
+        current = torch.npu.current_stream(self._hidden.device)
+        current.wait_stream(self._stream)
+        output = cast(torch.Tensor, self._output)
+        gate = cast(torch.Tensor, self._gate)
+        output.record_stream(current)
+        gate.record_stream(current)
+        # Keep collectives on the caller stream, ordered after routed reductions,
+        # and preserve BF16 reduction-then-gate rounding.
+        output = self._block.shared_expert.down_proj.forward_reduce(output)
+        return output * gate
 
 
 class _NpuQwen3_5Experts(nn.Module):
@@ -102,6 +156,14 @@ class _NpuQwen3_5Experts(nn.Module):
             )
         )
 
+    def prepare_routed_weights_nz(self) -> None:
+        """Pack BF16 routed expert weights into fractal-NZ on NPU."""
+        if self.w13.device.type not in ("npu", "privateuseone"):
+            return
+        w13_nz, w2_nz = kernels.prepare_grouped_moe_weights(self.w13.data, self.w2.data)
+        self.w13.data = w13_nz
+        self.w2.data = w2_nz
+
     def _route(
         self,
         router_logits: torch.Tensor,
@@ -113,19 +175,40 @@ class _NpuQwen3_5Experts(nn.Module):
             "softmax",
         )
 
-    def _forward_ep_level1(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _forward_ep_level1(
+        self,
+        hidden_states: torch.Tensor,
+        shared_execution: _SharedExpertExecution | None = None,
+    ) -> torch.Tensor:
         gathered_states, scatter_state = dp_gather_tokens(hidden_states, self.dp_size, self.dp_rank)
-        topk_weights, topk_ids = self._route(self.gate(gathered_states))
-        output = kernels.grouped_moe_bf16(
-            gathered_states,
-            topk_weights,
-            topk_ids,
-            self.w13,
-            self.w2,
-            self.num_experts,
-            self.start_expert,
-            self.local_experts,
-        )
+        router_logits = self.gate(gathered_states)
+        if shared_execution is not None:
+            shared_execution.gate_up()
+        topk_weights, topk_ids = self._route(router_logits)
+        if shared_execution is not None:
+            output = kernels.grouped_moe_bf16_staged(
+                gathered_states,
+                topk_weights,
+                topk_ids,
+                self.w13,
+                self.w2,
+                self.num_experts,
+                self.start_expert,
+                self.local_experts,
+                before_gmm2=shared_execution.activate,
+                before_combine=shared_execution.down,
+            )
+        else:
+            output = kernels.grouped_moe_bf16(
+                gathered_states,
+                topk_weights,
+                topk_ids,
+                self.w13,
+                self.w2,
+                self.num_experts,
+                self.start_expert,
+                self.local_experts,
+            )
         return reduce_and_scatter(
             output,
             scatter_state,
@@ -199,6 +282,17 @@ class NpuQwen3_5SparseMoEBlock(Qwen3_5SparseMoEBlockBase):
             device,
             reduce_results=not self.fuse_reductions,
         )
+        self._shared_stream: torch.npu.Stream | None = (
+            shared_expert_stream(device) if device.type in ("npu", "privateuseone") else None
+        )
+
+    def load_weights(
+        self,
+        state: ScopedWeightLoader,
+        context: ParallelLoadContext,
+    ) -> None:
+        super().load_weights(state, context)
+        self.experts.prepare_routed_weights_nz()
 
     def _pack_gate_up(
         self,
@@ -209,3 +303,25 @@ class NpuQwen3_5SparseMoEBlock(Qwen3_5SparseMoEBlockBase):
 
     def _pack_down(self, down: torch.Tensor) -> torch.Tensor:
         return down.transpose(1, 2).contiguous()
+
+    def _forward_opaque_overlap(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        execution = _SharedExpertExecution(self, hidden)
+        execution.gate_up()
+        execution.activate()
+        execution.down()
+        routed = self.experts(hidden)
+        return routed, execution.finish()
+
+    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+        if self._shared_stream is None:
+            return super().forward(hidden)
+        if self.experts._enable_mega_moe:
+            routed, shared = self._forward_opaque_overlap(hidden)
+        else:
+            execution = _SharedExpertExecution(self, hidden)
+            routed = self.experts._forward_ep_level1(hidden, execution)
+            shared = execution.finish()
+        output = routed + shared
+        if self.fuse_reductions:
+            distributed.tp_all_reduce(output)
+        return output

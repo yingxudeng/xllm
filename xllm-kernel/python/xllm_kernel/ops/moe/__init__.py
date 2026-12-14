@@ -272,13 +272,15 @@ def moe_token_unpermute(
 
 def moe_finalize_routing(
     permuted_tokens: torch.Tensor,
-    shared_input: torch.Tensor,
+    shared_input: torch.Tensor | None,
     probs: torch.Tensor,
     sorted_indices: torch.Tensor,
+    *,
+    drop_pad_mode: int = 2,
 ) -> torch.Tensor:
-    """Combine routed outputs and the shared expert using EP routing metadata."""
+    """Combine routed outputs (and optional shared expert) using EP routing metadata."""
     return _FINALIZE.get_prepared().function(
-        permuted_tokens, shared_input, None, None, probs, sorted_indices, None, drop_pad_mode=2
+        permuted_tokens, shared_input, None, None, probs, sorted_indices, None, drop_pad_mode=drop_pad_mode
     )
 
 

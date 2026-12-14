@@ -46,6 +46,8 @@ _COLUMN_BLOCK = {torch.int8: 32, torch.float16: 16, torch.bfloat16: 16}
 def _pack_fractal_nz(weight: torch.Tensor) -> torch.Tensor:
     if torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"enable":
         return weight
+    if torch_npu.get_npu_format(weight) == _FRACTAL_NZ:
+        return weight
     *batch, rows, columns = weight.shape
     column_block = _COLUMN_BLOCK[weight.dtype]
     row_padding, column_padding = -rows % 16, -columns % column_block

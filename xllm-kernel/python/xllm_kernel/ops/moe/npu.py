@@ -13,10 +13,14 @@ HAS_MEGA_MOE = torch.ops.xllm_kernel.has_mega_moe()
 
 
 def _moe_gating_top_k_softmax(x: torch.Tensor, topk: int, normalize: bool) -> tuple[torch.Tensor, torch.Tensor]:
-    weights, ids, _ = torch_npu.npu_moe_gating_top_k_softmax(x, k=topk)
-    if normalize:
-        weights = weights / weights.sum(-1, keepdim=True)
-    return weights.contiguous(), ids.contiguous()
+    weights, ids, _ = torch_npu.npu_moe_gating_top_k_softmax_v2(
+        x,
+        k=topk,
+        finished=None,
+        renorm=1 if normalize else 0,
+        output_softmax=False,
+    )
+    return weights, ids
 
 
 for operation in TORCH_OPERATIONS:

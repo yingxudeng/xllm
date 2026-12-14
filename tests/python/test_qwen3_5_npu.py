@@ -2274,3 +2274,194 @@ def test_npu_moe_falls_back_when_capacity_exceeds_limit(
     assert output is expected
     fallback.assert_called_once_with(hidden)
     mega_moe.assert_not_called()
+
+
+def test_grouped_moe_bf16_staged_invokes_milestones_and_mode3_for_remote_experts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xllm.python.kernels_npu import moe as npu_moe
+
+    events: list[str] = []
+    hidden = torch.randn(4, 16, dtype=torch.bfloat16)
+    topk_weights = torch.full((4, 2), 0.5, dtype=torch.bfloat16)
+    topk_ids = torch.tensor([[0, 5], [1, 6], [2, 7], [3, 4]], dtype=torch.int32)
+    w13 = torch.randn(4, 16, 16, dtype=torch.bfloat16)
+    w2 = torch.randn(4, 8, 16, dtype=torch.bfloat16)
+
+    def fake_init_routing(*args: object, **kwargs: object) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, None]:
+        events.append("init_routing")
+        return (
+            torch.zeros(8, 16, dtype=torch.bfloat16),
+            torch.arange(8, dtype=torch.int32),
+            torch.full((8,), 1, dtype=torch.int64),
+            None,
+        )
+
+    gemm_calls = 0
+
+    def fake_group_gemm(**kwargs: object) -> torch.Tensor:
+        nonlocal gemm_calls
+        gemm_calls += 1
+        events.append(f"gmm{gemm_calls}")
+        if gemm_calls == 1:
+            return torch.zeros(8, 16, dtype=torch.bfloat16)
+        return torch.zeros(8, 16, dtype=torch.bfloat16)
+
+    finalize_kwargs: dict[str, object] = {}
+
+    def fake_finalize(
+        permuted_tokens: torch.Tensor,
+        shared_input: torch.Tensor | None,
+        probs: torch.Tensor,
+        sorted_indices: torch.Tensor,
+        *,
+        drop_pad_mode: int = 2,
+    ) -> torch.Tensor:
+        events.append("finalize")
+        finalize_kwargs["shape"] = tuple(permuted_tokens.shape)
+        finalize_kwargs["shared_input"] = shared_input
+        finalize_kwargs["drop_pad_mode"] = drop_pad_mode
+        return torch.zeros_like(hidden)
+
+    monkeypatch.setattr(npu_moe, "moe_init_routing_v2", fake_init_routing)
+    monkeypatch.setattr(npu_moe, "_group_gemm", fake_group_gemm)
+    monkeypatch.setattr(npu_moe, "moe_finalize_routing", fake_finalize)
+    monkeypatch.setattr(kernels, "silu_and_mul", lambda x: torch.zeros(x.shape[0], x.shape[1] // 2, dtype=x.dtype))
+
+    out = npu_moe.grouped_moe_bf16_staged(
+        hidden,
+        topk_weights,
+        topk_ids,
+        w13,
+        w2,
+        num_total_experts=8,
+        start_expert_id=0,
+        num_experts_per_rank=4,
+        before_gmm2=lambda: events.append("before_gmm2"),
+        before_combine=lambda: events.append("before_combine"),
+    )
+
+    assert out.shape == hidden.shape
+    assert events == ["init_routing", "gmm1", "before_gmm2", "gmm2", "before_combine", "finalize"]
+    assert finalize_kwargs == {"shape": (2, 4, 16), "shared_input": None, "drop_pad_mode": 3}
+
+
+def test_aot_split_qkv_rmsnorm_mrope_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from xllm.python.kernels_npu import rotary_embedding
+
+    called: dict[str, object] = {}
+
+    class FakeOps:
+        @staticmethod
+        def has_split_qkv_rmsnorm_mrope_specialization(q_heads: int, kv_heads: int, head_size: int) -> bool:
+            return (q_heads, kv_heads, head_size) == (8, 1, 256)
+
+        @staticmethod
+        def build_split_qkv_rmsnorm_mrope_gather_pattern(
+            rope_dim: int, mrope_section: list[int], is_interleaved: bool, device: torch.device
+        ) -> torch.Tensor:
+            called["pattern"] = (rope_dim, mrope_section, is_interleaved, device)
+            return torch.zeros(8, dtype=torch.int32)
+
+        @staticmethod
+        def split_qkv_rmsnorm_mrope(*args: object) -> tuple[torch.Tensor, ...]:
+            called["split_args"] = len(args)
+            t = torch.zeros(1)
+            return (t, t, t, t)
+
+    monkeypatch.setattr(rotary_embedding, "_kernel_has_split_qkv_rmsnorm_mrope_specialization", lambda *_: False)
+    monkeypatch.setattr(rotary_embedding, "_SPLIT_QKV_RMSNORM_MROPE_OP", SimpleNamespace(prepared=None))
+    monkeypatch.setattr(torch.ops, "xllm_ops", FakeOps, raising=False)
+
+    assert rotary_embedding.has_split_qkv_rmsnorm_mrope_specialization(8, 1, 256) is True
+    assert rotary_embedding.has_split_qkv_rmsnorm_mrope_specialization(4, 1, 256) is False
+    rotary_embedding.prepare_split_qkv_rmsnorm_mrope(8, 1, 256)
+    pattern = rotary_embedding.build_split_qkv_rmsnorm_mrope_gather_pattern(64, [11, 11, 10], True, torch.device("cpu"))
+    assert pattern.shape == (8,)
+    z = torch.zeros(1)
+    q, k, v, g = rotary_embedding.split_qkv_rmsnorm_mrope(z, z, z, z, pattern, 1e-6, 8, 1, 256)
+    assert called["split_args"] == 9
+    assert q.shape == (1,) and g.shape == (1,)
+
+
+def test_npu_moe_shared_expert_overlap_preserves_staged_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _config(
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=16,
+        tp_size=2,
+        moe_tp_size=2,
+        ep_size=1,
+        world_size=2,
+    )
+    block = NpuQwen3_5SparseMoEBlock(cfg, torch.bfloat16, torch.device("cpu"))
+    events: list[str] = []
+
+    class FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def wait_stream(self, other: object) -> None:
+            events.append(f"{self.name}.wait({getattr(other, 'name', '?')})")
+
+    class FakeStreamCtx:
+        def __init__(self, s: FakeStream) -> None:
+            self._s = s
+
+        def __enter__(self) -> None:
+            events.append(f"enter:{self._s.name}")
+
+        def __exit__(self, *args: object) -> None:
+            events.append(f"exit:{self._s.name}")
+
+    main_stream = FakeStream("main")
+    aux_stream = FakeStream("aux")
+    block._shared_stream = aux_stream  # type: ignore[assignment]
+
+    fake_npu = SimpleNamespace(
+        Stream=FakeStream,
+        current_stream=lambda _dev: main_stream,
+        stream=lambda s: FakeStreamCtx(s),
+    )
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, s: None, raising=False)
+    monkeypatch.setattr(block.shared_expert, "forward_gate_up", lambda x: (events.append("shared_gu"), x)[1])
+    monkeypatch.setattr(block.shared_expert, "forward_activation", lambda x: (events.append("shared_act"), x)[1])
+    monkeypatch.setattr(
+        block.shared_expert, "forward_down", lambda x: (events.append("shared_down"), torch.full_like(x, 2.0))[1]
+    )
+    monkeypatch.setattr(block.shared_expert_gate, "forward", lambda x: torch.zeros(x.shape[0], 1, dtype=x.dtype))
+    monkeypatch.setattr(
+        block.experts,
+        "_route",
+        lambda logits: (
+            torch.ones(logits.shape[0], 2, dtype=logits.dtype),
+            torch.zeros(logits.shape[0], 2, dtype=torch.int32),
+        ),
+    )
+
+    def fake_staged(
+        *args: object, before_gmm2: object = None, before_combine: object = None, **kwargs: object
+    ) -> torch.Tensor:
+        events.append("routed_gmm1")
+        if callable(before_gmm2):
+            before_gmm2()
+        events.append("routed_gmm2")
+        if callable(before_combine):
+            before_combine()
+        events.append("routed_combine")
+        return torch.ones(2, cfg.hidden_size, dtype=torch.bfloat16)
+
+    monkeypatch.setattr(kernels, "grouped_moe_bf16_staged", fake_staged, raising=False)
+    monkeypatch.setattr(distributed, "tp_all_reduce", lambda x: (events.append("tp_all_reduce"), x)[1])
+
+    hidden = torch.ones(2, cfg.hidden_size, dtype=torch.bfloat16)
+    out = block(hidden)
+
+    # sigmoid(0) = 0.5 -> shared = 2.0 * 0.5 = 1.0; routed = 1.0 -> total = 2.0
+    torch.testing.assert_close(out, torch.full_like(hidden, 2.0))
+    assert events.index("shared_gu") < events.index("routed_gmm1")
+    assert events.index("routed_gmm1") < events.index("shared_act") < events.index("routed_gmm2")
+    assert events.index("routed_gmm2") < events.index("shared_down") < events.index("routed_combine")
+    assert events[-1] == "tp_all_reduce"
