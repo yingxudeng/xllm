@@ -67,9 +67,12 @@ class Glm52MtpModel(DeepseekV32MtpModel):
 
     _decoder_cls: ClassVar[type[DeepseekV3DecoderLayer]] = Glm52DecoderLayer
 
+    _FINAL_ADD_RMSNORM_MAX_TOKENS = 512
+
     def __init__(self, cfg: Glm52Config, device: torch.device) -> None:
         super().__init__(cfg, device)
         self._reuse_topk_by_layer = _resolve_mtp_topk_reuse(cfg)
+        self._final_norm_fused = False
 
     def _cp_context(self) -> CpContext | None:
         return get_forward_context().cp_context
@@ -92,15 +95,28 @@ class Glm52MtpModel(DeepseekV32MtpModel):
         return torch.where(positions.ne(0).unsqueeze(-1), hidden, 0)
 
     def _recurrent_hidden(self, hidden: torch.Tensor, residual: torch.Tensor | None) -> torch.Tensor:
+        self._final_norm_fused = False
+        if (
+            residual is not None
+            and not self.cfg.enable_attn_dp_weight_sharding
+            and self._cp_context() is None
+            and hidden.device.type == "npu"
+            and 0 < hidden.shape[0] <= self._FINAL_ADD_RMSNORM_MAX_TOKENS
+        ):
+            hidden, _ = self.norm(hidden, residual)
+            self._final_norm_fused = True
+            return hidden
         return hidden if residual is None else hidden + residual
 
     def _format_mtp_output(
         self, hidden: torch.Tensor, topk: torch.Tensor | None
     ) -> tuple[torch.Tensor, None, torch.Tensor | None]:
+        fused = self._final_norm_fused
+        self._final_norm_fused = False
         if self.cfg.enable_attn_dp_weight_sharding:
             hidden = _attn_dp_owner_rows(hidden, self.cfg)
         # Both recurrence and the vocabulary head consume post-norm hidden.
-        if hidden.shape[0] > 0:
+        if not fused and hidden.shape[0] > 0:
             hidden = self.norm(hidden)
         return hidden, None, topk if self.cfg.index_share_for_mtp_iteration else None
 
