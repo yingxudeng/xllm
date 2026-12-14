@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -211,6 +211,23 @@ class ForwardContext:
 
 
 _current_context: ContextVar[ForwardContext | None] = ContextVar("_current_context", default=None)
+
+
+_persistent_aux_capture: ContextVar[bool] = ContextVar("_persistent_aux_capture", default=False)
+
+
+@contextmanager
+def persistent_aux_capture() -> Iterator[None]:
+    """Declare the fixed-address aux output contract for a graph-runner forward."""
+    token = _persistent_aux_capture.set(True)
+    try:
+        yield
+    finally:
+        _persistent_aux_capture.reset(token)
+
+
+def needs_persistent_aux_capture() -> bool:
+    return _persistent_aux_capture.get()
 
 
 @contextmanager
