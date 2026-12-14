@@ -2034,7 +2034,7 @@ class Glm5NextMoE(nn.Module):
             shared.record_stream(current)
         # Scale before the final cast: BF16/FP16 scaling would otherwise round
         # away small residuals when routed and shared contributions cancel.
-        output = torch.add(shared.float(), routed.float(), alpha=self.routed_scaling).to(flat.dtype)
+        output = _scaled_add_fp32(shared, routed, self.routed_scaling)
         output.masked_fill_(~token_mask[:, None], 0)
         return output.reshape(hidden_states.shape)
 
@@ -2043,6 +2043,36 @@ class Glm5NextMoE(nn.Module):
 # mHC (Manifold-constrained Hyper-Connection) residual — faithful port of
 # transformers Glm5NextTextHyperConnection / Glm5NextTextHyperHead.
 # ---------------------------------------------------------------------------
+_SCALED_ADD_TRITON_EAGER_MIN_NUMEL = 12_000_000
+_SCALED_ADD_TRITON_FN = None
+
+
+def _get_scaled_add_triton():
+    global _SCALED_ADD_TRITON_FN
+    if _SCALED_ADD_TRITON_FN is None:
+        try:
+            from xllm.python.kernels_npu.triton.scaled_add import scaled_add_fp32_triton
+
+            _SCALED_ADD_TRITON_FN = scaled_add_fp32_triton
+        except Exception:
+            _SCALED_ADD_TRITON_FN = False
+    return _SCALED_ADD_TRITON_FN if _SCALED_ADD_TRITON_FN is not False else None
+
+
+def _scaled_add_fp32(shared: torch.Tensor, routed: torch.Tensor, alpha: float) -> torch.Tensor:
+    if (
+        shared.device.type in ("npu", "privateuseone")
+        and shared.dtype == routed.dtype
+        and shared.dtype in (torch.bfloat16, torch.float16)
+        and shared.shape == routed.shape
+        and (in_acl_graph() or shared.numel() >= _SCALED_ADD_TRITON_EAGER_MIN_NUMEL)
+    ):
+        triton_fn = _get_scaled_add_triton()
+        if triton_fn is not None:
+            return triton_fn(shared, routed, alpha)
+    return torch.add(shared.float(), routed.float(), alpha=alpha).to(shared.dtype)
+
+
 class Glm5NextHyperConnection(nn.Module):
     """4-stream hyper-connection residual (reference 216-292).
 
