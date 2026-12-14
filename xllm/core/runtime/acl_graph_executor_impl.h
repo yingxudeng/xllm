@@ -89,7 +89,8 @@ class AclGraph {
   void prepare_replay_inputs(const torch::Tensor& tokens,
                              const torch::Tensor& positions,
                              std::vector<KVCache>& kv_cache,
-                             const ModelParams& params);
+                             const ModelParams& params,
+                             bool return_graph_params = false);
 
   void prepare_decode_graph_tasks(const StaticGraphTaskSignature& signature,
                                   const c10_npu::NPUStream& signal_stream);
@@ -121,6 +122,16 @@ class AclGraph {
   aclrtEvent replay_done_event_ = nullptr;
   std::shared_ptr<AclGraphTaskUpdateContext> graph_task_context_;
   std::optional<c10_npu::NPUStream> update_stream_;
+  // Own the source tokens and padded host metadata until this slot's replay
+  // consumes the release/acquire publication. Token storage/size checks bind
+  // the prepared input; batch_id is an additional consistency check, not an
+  // independent generation counter. Device ordering still requires events.
+  struct PreparedGraphInputs {
+    ModelParams params;
+    torch::Tensor tokens;
+    uint64_t batch_id = 0;
+  };
+  std::optional<PreparedGraphInputs> prepared_graph_inputs_;
   std::atomic<bool> replay_inputs_prepared_{false};
   std::atomic<bool> static_tasks_signaled_{false};
   bool first_hybrid_replay_after_capture_ = false;

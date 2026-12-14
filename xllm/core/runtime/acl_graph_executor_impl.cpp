@@ -695,13 +695,31 @@ ModelOutput AclGraph::replay(CausalLM* model,
       !graph_task_context_->fused_infer_attention_tasks.empty();
   const bool replay_inputs_prepared =
       replay_inputs_prepared_.exchange(false, std::memory_order_acq_rel);
+  std::optional<PreparedGraphInputs> prepared_graph_inputs;
+  if (replay_inputs_prepared) {
+    prepared_graph_inputs = std::move(prepared_graph_inputs_);
+    prepared_graph_inputs_.reset();
+  }
   const bool static_tasks_signaled =
       static_graph_task_signature_.has_value() &&
       static_tasks_signaled_.exchange(
           /*desired=*/false, std::memory_order_acq_rel);
+  // Hybrid decode still refreshes FIA/conv tasks on every replay. Their host
+  // arguments can come from this input's earlier persistent update, provided
+  // the producer's ready event and the matching generation are preserved.
+  const bool can_use_prepared_metadata =
+      prepared_graph_inputs.has_value() && actual_num_tokens > 0 &&
+      params.meta.batch_forward_type.is_decode() &&
+      params.meta.q_max_seq_len <= 1 && model->is_hybrid_linear_attention() &&
+      !model->requires_graph_forward_metadata() &&
+      prepared_graph_inputs->batch_id == params.meta.batch_id &&
+      prepared_graph_inputs->tokens.size(0) == actual_num_tokens &&
+      prepared_graph_inputs->tokens.data_ptr() == tokens.data_ptr() &&
+      params.graph.input_tokens_override.defined() &&
+      params.graph.input_tokens_override.data_ptr() == tokens.data_ptr();
   const bool can_use_prepared_inputs =
       replay_inputs_prepared && params.graph.input_tokens_override.defined() &&
-      !needs_graph_metadata;
+      (!needs_graph_metadata || can_use_prepared_metadata);
   std::optional<ModelParams> graph_params;
   if (graph_paged_attention_tiling_data_.defined()) {
     if (bound_decode_input_addresses(positions, params) !=
@@ -720,6 +738,9 @@ ModelOutput AclGraph::replay(CausalLM* model,
     }
   } else if (can_use_prepared_inputs) {
     persistent_param_.update_tokens(tokens, params, num_tokens_);
+    if (needs_graph_metadata) {
+      graph_params.emplace(std::move(prepared_graph_inputs->params));
+    }
   } else {
     auto [k_cache, v_cache] = find_attention_plan_kv_cache(kv_cache);
     auto updated_graph_params =
@@ -783,21 +804,39 @@ ModelOutput AclGraph::replay(CausalLM* model,
 void AclGraph::prepare_replay_inputs(const torch::Tensor& tokens,
                                      const torch::Tensor& positions,
                                      std::vector<KVCache>& kv_cache,
-                                     const ModelParams& params) {
+                                     const ModelParams& params,
+                                     bool return_graph_params) {
+  if (graph_paged_attention_tiling_data_.defined()) {
+    return;
+  }
   const uint32_t actual_num_tokens =
       static_cast<uint32_t>(tokens.size(/*dim=*/0));
   CHECK_LE(actual_num_tokens, num_tokens_)
       << "num_tokens mismatch: expected <= " << num_tokens_ << ", got "
       << actual_num_tokens;
+  const bool has_fia_tasks =
+      graph_task_context_ != nullptr &&
+      !graph_task_context_->fused_infer_attention_tasks.empty();
   auto [k_cache, v_cache] = find_attention_plan_kv_cache(kv_cache);
-  persistent_param_.update(tokens,
-                           k_cache,
-                           v_cache,
-                           positions,
-                           params,
-                           num_tokens_,
-                           /*return_capture_params=*/false,
-                           /*skip_token_update=*/true);
+  auto graph_params =
+      persistent_param_.update(tokens,
+                               k_cache,
+                               v_cache,
+                               positions,
+                               params,
+                               num_tokens_,
+                               /*return_capture_params=*/return_graph_params,
+                               /*skip_token_update=*/true,
+                               /*for_capture=*/false,
+                               /*update_paged_attention_plan=*/!has_fia_tasks);
+  prepared_graph_inputs_.reset();
+  if (return_graph_params && graph_params.has_value()) {
+    prepared_graph_inputs_.emplace(PreparedGraphInputs{
+        std::move(*graph_params),
+        tokens,
+        params.meta.batch_id,
+    });
+  }
   replay_inputs_prepared_.store(true, std::memory_order_release);
 }
 
@@ -1158,8 +1197,11 @@ void AclGraphExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
                                                const torch::Tensor& positions,
                                                std::vector<KVCache>& kv_caches,
                                                ModelParams& params) {
+  const bool is_hybrid_regular_decode =
+      model_->is_hybrid_linear_attention() && params.meta.q_max_seq_len <= 1;
   if (graph_slot_count_ <= 1 || model_->requires_graph_forward_metadata() ||
-      model_->is_hybrid_linear_attention() || !supports_graph_input(params) ||
+      (model_->is_hybrid_linear_attention() && !is_hybrid_regular_decode) ||
+      !supports_graph_input(params) ||
       !is_qwen3_5_dp_graph_step_supported(args_, options_, params)) {
     return;
   }
@@ -1209,7 +1251,12 @@ void AclGraphExecutorImpl::prepare_graph_input(const torch::Tensor& tokens,
     graph = it->second;
     slot.is_prepared = true;
   }
-  graph->prepare_replay_inputs(tokens, positions, kv_caches, params);
+  graph->prepare_replay_inputs(
+      tokens,
+      positions,
+      kv_caches,
+      params,
+      /*return_graph_params=*/is_hybrid_regular_decode);
 }
 
 void AclGraphExecutorImpl::prepare_decode_graph_tasks(

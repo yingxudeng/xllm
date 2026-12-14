@@ -1399,4 +1399,66 @@ TEST_F(AclGraphExecutorTest, GraphExecutorUsesFirstFullAttentionKvCache) {
                               /*atol=*/1e-6));
 }
 
+TEST_F(AclGraphExecutorTest,
+       HybridPreparedDecodeInputsFollowCurrentGeneration) {
+  class HybridSimpleCausalLM final : public SimpleCausalLM {
+   public:
+    using SimpleCausalLM::SimpleCausalLM;
+    bool is_hybrid_linear_attention() override { return true; }
+  };
+
+  auto batch = CreateTestBatch();
+  auto input = batch->prepare_forward_input(model_args_, nullptr);
+  input = input.to(*device_, /*dtype=*/torch::kFloat32);
+  HybridSimpleCausalLM model(model_args_, *device_);
+  runtime::Options options = options_;
+  options.enable_graph_double_buffer(true);
+  npu::AclGraphExecutorImpl executor(&model, model_args_, *device_, options);
+
+  // Capture both double-buffer slots before exercising prepared replay.
+  for (int32_t slot = 0; slot < 2; ++slot) {
+    executor.run(
+        input.token_ids, input.positions, kv_caches_, input.input_params);
+  }
+  const int32_t forwards_after_capture = model.forward_count_;
+  for (int32_t step = 0; step < 6; ++step) {
+    SCOPED_TRACE(step);
+    input.input_params.meta.batch_id = 0;
+    input.token_ids.fill_(100 + step);
+    input.positions.fill_(10 + step);
+    const int32_t kv_length = 9 + step % 3;
+    input.input_params.meta.kv_max_seq_len = kv_length;
+    input.input_params.attention.host.kv_seq_lens = {kv_length};
+    input.input_params.attention.device.kv_seq_lens.fill_(kv_length);
+    input.input_params.attention.device.new_cache_slots.fill_(20 + step);
+    input.input_params.attention.device.block_tables.fill_(1 + step);
+    input.input_params.graph.input_tokens_override = input.token_ids;
+    executor.prepare_graph_input(
+        input.token_ids, input.positions, kv_caches_, input.input_params);
+    // Simulate discarded prepared generations: replay must fall back cleanly
+    // when either batch_id or token storage diverges.
+    if (step == 2) {
+      ++input.input_params.meta.batch_id;
+      input.input_params.attention.device.new_cache_slots.fill_(/*value=*/40);
+    }
+    if (step == 4) {
+      input.token_ids = input.token_ids.clone();
+      input.token_ids.fill_(/*value=*/111);
+      input.input_params.graph.input_tokens_override = input.token_ids;
+      input.input_params.attention.device.block_tables.fill_(/*value=*/9);
+    }
+    c10_npu::npuSynchronizeDevice();
+    const auto actual = executor.run(
+        input.token_ids, input.positions, kv_caches_, input.input_params);
+    EXPECT_EQ(model.forward_count_, forwards_after_capture);
+    const auto expected = model.forward(
+        input.token_ids, input.positions, kv_caches_, input.input_params);
+    EXPECT_TRUE(torch::allclose(expected.hidden_states,
+                                actual.hidden_states,
+                                /*rtol=*/1e-5,
+                                /*atol=*/1e-6));
+    model.forward_count_ = forwards_after_capture;
+  }
+}
+
 }  // namespace xllm
