@@ -31,6 +31,8 @@ class VideoProcessor {
   virtual bool process(const torch::Tensor& origin_video,
                        const VideoMetadata& metadata,
                        MMDataItem& output_item) const = 0;
+
+  virtual VideoFrameSelector video_frame_selector() const { return {}; }
 };
 
 class VideoNoneProcessor final : public VideoProcessor {

@@ -150,6 +150,8 @@ enum class MMErrCode : uint8_t {
   HANDLER_ERR = 7,
   DURATION_EXCEEDED = 8,
   AUDIO_DECODE_ERR = 9,
+  VIDEO_DECODE_LIMIT = 10,
+  VIDEO_DECODE_BUSY = 11,
 };
 
 inline const char* MMErrToString(MMErrCode code) {
@@ -169,6 +171,10 @@ inline const char* MMErrToString(MMErrCode code) {
       return "Maximum audio duration exceeded.";
     case MMErrCode::AUDIO_DECODE_ERR:
       return "Failed to decode audio file.";
+    case MMErrCode::VIDEO_DECODE_LIMIT:
+      return "Sampled video exceeds the per-video RGB decode budget.";
+    case MMErrCode::VIDEO_DECODE_BUSY:
+      return "Sampled video RGB decode budget is busy; retry later.";
     case MMErrCode::INVALID_URL_ERR:
       return "Use a data URL (base64 or binary) or an HTTP URL. "
              "Offline image and video inputs also accept local files.";
@@ -183,7 +189,8 @@ class MMHandlerSet;
 class ThreadPool;
 class MMInputTransfer {
  public:
-  explicit MMInputTransfer(bool offline);
+  explicit MMInputTransfer(bool offline,
+                           const VideoFrameSelector& select_frames = {});
   ~MMInputTransfer();
 
   MMErrCode trans(const std::vector<Message>& messages, MMInput& inputs);

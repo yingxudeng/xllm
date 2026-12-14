@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "core/framework/multimodal/mm_type.h"
 #include "core/framework/tokenizer/tokenizer_args.h"
 
 namespace xllm {
@@ -48,6 +49,7 @@ class MultimodalProcessorBase {
                                      std::vector<int32_t>& token_ids) = 0;
   virtual bool process_multimodal(const MMInput& inputs,
                                   MMData& data) const = 0;
+  virtual VideoFrameSelector video_frame_selector() const { return {}; }
 };
 
 std::unique_ptr<MultimodalProcessorBase> create_multimodal_processor(

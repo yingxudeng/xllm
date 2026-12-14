@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <butil/base64.h>
 #include <butil/strings/string_number_conversions.h>
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 
 #include <fstream>
@@ -30,6 +31,13 @@ limitations under the License.
 #include "core/util/http_downloader.h"
 #include "mm_codec.h"
 #include "mm_embedding_handler.h"
+
+DEFINE_int32(video_decode_max_mib,
+             1536,
+             "Maximum retained sampled RGB storage per video in MiB.");
+DEFINE_int32(video_decode_total_mib,
+             2560,
+             "Maximum retained sampled RGB storage per server process in MiB.");
 
 namespace xllm {
 
@@ -192,6 +200,9 @@ MMErrCode VideoHandler::load(const MMContent& content,
   }
 }
 
+VideoHandler::VideoHandler(bool offline, VideoFrameSelector select_frames)
+    : MMHandlerBase(offline), select_frames_(std::move(select_frames)) {}
+
 MMErrCode VideoHandler::decode(const MMContent&, MMInputItem& input) {
   if (::xllm::ModelConfig::get_instance().use_audio_in_video()) {
     FFmpegAudioDecoder audio_decoder;
@@ -205,10 +216,36 @@ MMErrCode VideoHandler::decode(const MMContent&, MMInputItem& input) {
   }
 
   FFmpegVideoDecoder decoder;
-  if (!decoder.decode(input.raw_data, input.decode_video, input.video_meta)) {
-    return MMErrCode::DECODE_ERR;
+  if (!select_frames_) {
+    return decoder.decode(input.raw_data, input.decode_video, input.video_meta)
+               ? MMErrCode::SUCCESS
+               : MMErrCode::DECODE_ERR;
   }
-  return MMErrCode::SUCCESS;
+  constexpr uint64_t kBytesPerMib = 1024ULL * 1024ULL;
+  const uint64_t max_video_bytes =
+      static_cast<uint64_t>(std::max(1, FLAGS_video_decode_max_mib)) *
+      kBytesPerMib;
+  const uint64_t max_total_bytes =
+      static_cast<uint64_t>(
+          std::max(FLAGS_video_decode_max_mib,
+                   std::max(1, FLAGS_video_decode_total_mib))) *
+      kBytesPerMib;
+  switch (decoder.decode_sampled(input.raw_data,
+                                 select_frames_,
+                                 input.decode_video,
+                                 input.video_meta,
+                                 max_video_bytes,
+                                 max_total_bytes)) {
+    case SampledVideoDecodeStatus::SUCCESS:
+      return MMErrCode::SUCCESS;
+    case SampledVideoDecodeStatus::VIDEO_LIMIT:
+      return MMErrCode::VIDEO_DECODE_LIMIT;
+    case SampledVideoDecodeStatus::BUSY:
+      return MMErrCode::VIDEO_DECODE_BUSY;
+    case SampledVideoDecodeStatus::DECODE_ERROR:
+      return MMErrCode::DECODE_ERR;
+  }
+  return MMErrCode::DECODE_ERR;
 }
 
 MMErrCode AudioHandler::load(const MMContent& content,
@@ -247,9 +284,11 @@ MMErrCode AudioHandler::decode(const MMContent& content, MMInputItem& input) {
   return MMErrCode::SUCCESS;
 }
 
-MMHandlerSet::MMHandlerSet(bool offline) {
+MMHandlerSet::MMHandlerSet(bool offline,
+                           const VideoFrameSelector& select_frames) {
   handlers_["image_url"] = std::make_unique<ImageHandler>(offline);
-  handlers_["video_url"] = std::make_unique<VideoHandler>(offline);
+  handlers_["video_url"] =
+      std::make_unique<VideoHandler>(offline, select_frames);
   handlers_["audio_url"] = std::make_unique<AudioHandler>(offline);
   handlers_["image_embedding"] =
       std::make_unique<MMEmbeddingHandler>(MMType::IMAGE);

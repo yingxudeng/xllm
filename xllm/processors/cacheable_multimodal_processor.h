@@ -46,6 +46,9 @@ class CacheableMultimodalProcessor final : public MultimodalProcessorBase {
       std::vector<std::vector<int32_t>>& token_ids,
       bool add_special_tokens = true) override;
   bool process_multimodal(const MMInput& inputs, MMData& data) const override;
+  VideoFrameSelector video_frame_selector() const override {
+    return inner_->video_frame_selector();
+  }
 
  private:
   void assemble(std::vector<std::optional<MMDataItem>>& cache_hits,

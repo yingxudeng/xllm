@@ -115,8 +115,8 @@ VLMRequestFactory::VLMRequestFactory(MultimodalProcessorBase* processor,
   CHECK(model_args_ != nullptr);
   CHECK(options_ != nullptr);
   CHECK(rate_limiter_ != nullptr);
-  mm_input_transfer_ =
-      std::make_unique<MMInputTransfer>(options_->enable_offline_inference());
+  mm_input_transfer_ = std::make_unique<MMInputTransfer>(
+      options_->enable_offline_inference(), processor_->video_frame_selector());
   if (options_->enable_service_routing()) {
     CHECK(rpc_response_handler != nullptr);
     batch_callback_ = [handler = std::move(rpc_response_handler)](
@@ -529,7 +529,10 @@ VLMRequestFactory::prepare_chat_prompt(std::vector<Message> messages,
     HISTOGRAM_OBSERVE(mm_input_loading_latency_milliseconds,
                       static_cast<int64_t>(load_timer.elapsed_milliseconds()));
     if (code != MMErrCode::SUCCESS) {
-      CALLBACK_WITH_ERROR(StatusCode::INVALID_ARGUMENT,
+      const StatusCode status_code = code == MMErrCode::VIDEO_DECODE_BUSY
+                                         ? StatusCode::RESOURCE_EXHAUSTED
+                                         : StatusCode::INVALID_ARGUMENT;
+      CALLBACK_WITH_ERROR(status_code,
                           MMErrToString(code),
                           sp.service_request_id,
                           sp.source_xservice_addr);

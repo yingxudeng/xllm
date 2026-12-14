@@ -76,7 +76,7 @@ class ImageHandler : public MMHandlerBase {
 
 class VideoHandler : public MMHandlerBase {
  public:
-  using MMHandlerBase::MMHandlerBase;
+  explicit VideoHandler(bool offline, VideoFrameSelector select_frames = {});
   ~VideoHandler() = default;
 
   MMErrCode load(const MMContent& content,
@@ -86,6 +86,7 @@ class VideoHandler : public MMHandlerBase {
 
  private:
   std::string dataurl_prefix_{"data:video"};
+  VideoFrameSelector select_frames_;
 };
 
 class AudioHandler : public MMHandlerBase {
@@ -104,7 +105,8 @@ class AudioHandler : public MMHandlerBase {
 
 class MMHandlerSet {
  public:
-  explicit MMHandlerSet(bool offline);
+  explicit MMHandlerSet(bool offline,
+                        const VideoFrameSelector& select_frames = {});
   ~MMHandlerSet();
 
   MMErrCode process(const std::string& type,

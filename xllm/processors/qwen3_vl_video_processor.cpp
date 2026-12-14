@@ -146,6 +146,22 @@ torch::Tensor Qwen3VLVideoProcessor::sample_frames(
   return idx;
 }
 
+VideoFrameSelector Qwen3VLVideoProcessor::video_frame_selector() const {
+  if (!do_sample_frame_) {
+    return {};
+  }
+  return VideoFrameSelector{.select = [this](const VideoMetadata& metadata) {
+    const torch::Tensor indices = sample_frames(metadata,
+                                                min_frames_,
+                                                max_frames_,
+                                                /*num_frames=*/-1,
+                                                /*set_fps=*/2.0)
+                                      .contiguous();
+    const auto* data = indices.data_ptr<int64_t>();
+    return std::vector<int64_t>(data, data + indices.numel());
+  }};
+}
+
 bool Qwen3VLVideoProcessor::process(const torch::Tensor& origin_video,
                                     const VideoMetadata& metadata,
                                     MMDataItem& output_item) const {
@@ -178,19 +194,43 @@ bool Qwen3VLVideoProcessor::process_video(const torch::Tensor& origin_video,
   }
 
   torch::Tensor indices;
+  torch::Tensor video;
   if (do_sample_frame_) {
     indices = sample_frames(metadata,
                             min_frames_,
                             max_frames_,
                             /*num_frames=*/-1,
                             /*set_fps=*/2.0);
+    if (metadata.frames_preselected && metadata.frame_indices.defined() &&
+        metadata.frame_indices.numel() == origin_video.size(0)) {
+      if (torch::equal(indices, metadata.frame_indices)) {
+        video = origin_video;
+      } else {
+        const torch::Tensor preselected = metadata.frame_indices.contiguous();
+        const auto* begin = preselected.data_ptr<int64_t>();
+        const auto* end = begin + preselected.numel();
+        const torch::Tensor wanted = indices.contiguous();
+        const auto* wdata = wanted.data_ptr<int64_t>();
+        std::vector<int64_t> local_positions;
+        local_positions.reserve(static_cast<size_t>(wanted.numel()));
+        for (int64_t i = 0; i < wanted.numel(); ++i) {
+          const auto* it = std::lower_bound(begin, end, wdata[i]);
+          CHECK(it != end && *it == wdata[i])
+              << "Preselected video frames missing index " << wdata[i];
+          local_positions.push_back(it - begin);
+        }
+        video = origin_video.index_select(
+            /*dim=*/0, torch::tensor(local_positions, torch::kLong));
+      }
+    } else {
+      video = origin_video.index_select(/*dim=*/0, indices);
+    }
   } else {
     indices = torch::arange(0,
                             static_cast<int64_t>(origin_video.size(0)),
                             torch::TensorOptions().dtype(torch::kLong));
+    video = origin_video.index_select(/*dim=*/0, indices);
   }
-
-  auto video = origin_video.index_select(/*dim=*/0, indices);
   int64_t sampled_total_frames = video.size(0);
 
   metadata.frame_indices = indices;
