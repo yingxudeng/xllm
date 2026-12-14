@@ -73,6 +73,7 @@ def initialize_runtime() -> None:
         from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
         from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
         from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
+        from xllm_kernel.ops.engram import ENGRAM_TRITON_OPERATIONS
         from xllm_kernel.ops.gemm import has_grouped_matmul_out
         from xllm_kernel.ops.moe import (
             FUSED_MOE_GMM1_OPERATIONS,
@@ -154,6 +155,7 @@ def initialize_runtime() -> None:
                 "vision_rotary_mul",
                 "reshape_paged_cache",
                 "update_decode_graph_metadata",
+                *(ENGRAM_TRITON_OPERATIONS if find_spec("triton") is not None else ()),
                 *(
                     (
                         "shared_full_indices_out",

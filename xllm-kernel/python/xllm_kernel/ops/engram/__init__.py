@@ -34,7 +34,13 @@ TRITON_OPERATIONS = tuple(
     )
 )
 (_PREPARE_UNIT_QUERY_HASH, _WRITE_UNIT_QUERY_HISTORY, _HASH_ROWS, _LOOKUP_INT8, _ENGRAM_GATE) = TRITON_OPERATIONS
+ENGRAM_TRITON_OPERATIONS = tuple(operation.contract.operation for operation in TRITON_OPERATIONS)
 OPERATIONS = TRITON_OPERATIONS
+
+
+def has_engram_ops() -> bool:
+    """Return whether the worker prepared the fused Ascend Triton Engram ops."""
+    return all(operation.prepared is not None for operation in TRITON_OPERATIONS)
 
 
 def prepare_unit_query_hash(

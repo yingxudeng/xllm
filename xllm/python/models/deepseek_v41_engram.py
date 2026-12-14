@@ -29,6 +29,20 @@ import torch.nn.functional as F
 from xllm.python.attention.dsa_metadata import last_ring_writes
 from xllm.python.model_executor.forward_context import in_acl_graph
 
+try:
+    from xllm_kernel.ops import engram as _engram_ops
+except ImportError:
+    _engram_ops = None
+
+
+def _use_fused_npu_engram(device: torch.device) -> bool:
+    return (
+        _engram_ops is not None
+        and _engram_ops.has_engram_ops()
+        and device.type == "npu"
+        and os.environ.get("XLLM_NPU_FUSED_ENGRAM", "1") != "0"
+    )
+
 # Cache value for tokens that take no part in an n-gram (image spans).
 ENGRAM_DEAD_ID = -1
 # Image sentinel / padding token ids that break an n-gram (mm_preprocess.py).
@@ -329,6 +343,7 @@ class EngramHashState(nn.Module):
         self.layout = layout
         self.pad_id = int(token_map[layout.pad_token_id].item())
         self.register_buffer("token_map", token_map.to(torch.int64), persistent=False)
+        self.register_buffer("_token_map_i32", token_map.to(torch.int32), persistent=False)
         self.register_buffer(
             "primes",
             torch.tensor(layout.primes, dtype=torch.int64),
@@ -399,6 +414,81 @@ class EngramHashState(nn.Module):
             return output
         pos = positions.reshape(-1).to(torch.int64)
         ids = input_ids.reshape(-1).to(torch.int64)
+        cache = self._cache
+
+        if _use_fused_npu_engram(device):
+            dead_flat = dead_mask.reshape(-1)
+            active_block_table = block_table if block_table is not None and block_table.numel() > 0 else None
+            can_unit_query = (
+                cache is not None
+                and active_block_table is not None
+                and slot_mapping is not None
+                and query_start_loc.numel() == num_tokens + 1
+                and active_block_table.shape[0] >= num_tokens
+                and (
+                    in_acl_graph()
+                    or bool(
+                        torch.equal(
+                            query_start_loc.reshape(-1),
+                            torch.arange(num_tokens + 1, dtype=query_start_loc.dtype, device=device),
+                        )
+                    )
+                )
+            )
+            if can_unit_query:
+                slots = slot_mapping.reshape(-1)
+                comp_i32, chunk_start = _engram_ops.prepare_unit_query_hash(
+                    ids,
+                    pos,
+                    dead_flat,
+                    slots,
+                    active_block_table,
+                    swa_block_size,
+                    self._token_map_i32,
+                    max_ngram,
+                )
+                req = torch.arange(num_tokens, dtype=torch.int64, device=device)
+                output = _engram_ops.hash_rows(
+                    comp_i32,
+                    pos,
+                    req,
+                    chunk_start,
+                    cache,
+                    active_block_table,
+                    swa_block_size,
+                    None,
+                    None,
+                    self.multipliers,
+                    self.primes,
+                    self.offsets,
+                    self.pad_id,
+                )
+                _engram_ops.write_unit_query_history(cache, comp_i32, slots)
+                return output
+
+            req = self._sequence_index(pos, query_start_loc)
+            chunk_start = pos[query_start_loc.to(torch.int64)[req].clamp(0, num_tokens - 1)]
+            comp = self._token_map_i32[ids.clamp(0, self._token_map_i32.numel() - 1)]
+            comp_i32 = torch.where(dead_flat, ENGRAM_DEAD_ID, comp).to(torch.int32).contiguous()
+            output = _engram_ops.hash_rows(
+                comp_i32,
+                pos.contiguous(),
+                req.contiguous(),
+                chunk_start.contiguous(),
+                cache,
+                active_block_table,
+                swa_block_size,
+                None,
+                None,
+                self.multipliers,
+                self.primes,
+                self.offsets,
+                self.pad_id,
+            )
+            if slot_mapping is not None and cache is not None:
+                self._write_hash_cache(cache, comp_i32, slot_mapping)
+            return output
+
         req = self._sequence_index(pos, query_start_loc)
         chunk_start = pos[query_start_loc.to(torch.int64)[req].clamp(0, num_tokens - 1)]
 
@@ -408,7 +498,6 @@ class EngramHashState(nn.Module):
         rows = torch.arange(num_tokens, device=device)
         rolling = torch.zeros(num_tokens, num_layers, dtype=torch.int64, device=device)
         blocked = torch.zeros(num_tokens, dtype=torch.bool, device=device)
-        cache = self._cache
         for shift in range(max_ngram):
             lookback = pos - shift
             in_batch = lookback >= chunk_start
@@ -581,6 +670,26 @@ class EngramEmbedding(nn.Module):
                 dtype=torch.bfloat16,
                 device=indices.device,
             )
+        if (
+            self.storage == ENGRAM_STORAGE_INT8
+            and num_tokens > 0
+            and _use_fused_npu_engram(indices.device)
+            and self.weight.device == indices.device
+            and self.weight_scale.device == indices.device
+        ):
+            return _engram_ops.lookup_int8(
+                indices,
+                self.weight.contiguous(),
+                self.weight_scale.contiguous(),
+                self.head_start,
+                self.part_n_hash_cols,
+                self.vocab_start,
+                self.vocab_end,
+                self.dim,
+                self.quant_block,
+                mapped_host=False,
+                e8m0=False,
+            )
         local_cols = indices[:, self.head_start : self.head_start + self.part_n_hash_cols]
         if local_cols.size(1) < self.part_n_hash_cols:
             # tp_size does not divide n_hash_cols: the last head-owning
@@ -682,6 +791,25 @@ class Engram(nn.Module):
         rows = self.embed(hash_ids).to(self.wkv.weight.dtype)
         kv = self.wkv(rows.flatten(-2))
         num_tokens, hc_mult, dim = hidden_states.shape
+        if num_tokens > 0 and _use_fused_npu_engram(hidden_states.device):
+            gate_hidden = (
+                (hidden_states.float() @ self.gate_unrotate) if self.gate_unrotate is not None else hidden_states
+            )
+            mask = (
+                token_mask.reshape(-1).to(torch.bool).contiguous()
+                if token_mask is not None
+                else torch.ones(num_tokens, dtype=torch.bool, device=hidden_states.device)
+            )
+            return _engram_ops.engram_gate(
+                hidden_states.contiguous(),
+                gate_hidden.contiguous(),
+                kv.contiguous(),
+                self.q_weight.contiguous(),
+                self.k_weight.contiguous(),
+                mask,
+                self.eps,
+                _ENGRAM_GATE_CLAMP,
+            )
         keys = kv[:, : hc_mult * dim].view(num_tokens, hc_mult, dim).float()
         value = kv[:, hc_mult * dim :].float()
         hidden = hidden_states.float()
