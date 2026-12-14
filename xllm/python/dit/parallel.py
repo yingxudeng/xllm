@@ -195,6 +195,16 @@ class ParallelRMSNorm(nn.Module):
     def forward(self, states: torch.Tensor) -> torch.Tensor:
         if self._rms_norm is not None:
             return self._rms_norm(states, self.weight, self._eps)
+        if (
+            self._group.size == 1
+            and states.device.type == "npu"
+            and states.numel() > 0
+            and states.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and self.weight.dtype == states.dtype
+            and hasattr(torch.ops, "npu")
+            and hasattr(torch.ops.npu, "npu_rms_norm")
+        ):
+            return torch.ops.npu.npu_rms_norm(states, self.weight, self._eps)[0]
         values = states.float()
         variance = self._group.reduce(values.square().mean(dim=-1, keepdim=True)) / self._group.size
         normalized = values * torch.rsqrt(variance + self._eps)
