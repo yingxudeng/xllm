@@ -232,6 +232,29 @@ def write_mla_paged_cache(
     )
 
 
+_TRITON_GATHER_INDEX_HISTORY = None
+_TRITON_GATHER_INDEX_HISTORY_CHECKED = False
+
+
+def _get_triton_gather_index_history():
+    global _TRITON_GATHER_INDEX_HISTORY, _TRITON_GATHER_INDEX_HISTORY_CHECKED
+    if not _TRITON_GATHER_INDEX_HISTORY_CHECKED:
+        try:
+            from xllm.python.kernels_npu.triton.gather_index_history import (
+                supports_triton_gather_index_history,
+                triton_gather_index_history,
+            )
+
+            _TRITON_GATHER_INDEX_HISTORY = (
+                supports_triton_gather_index_history,
+                triton_gather_index_history,
+            )
+        except Exception:
+            _TRITON_GATHER_INDEX_HISTORY = None
+        _TRITON_GATHER_INDEX_HISTORY_CHECKED = True
+    return _TRITON_GATHER_INDEX_HISTORY
+
+
 class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
     """NPU attention backend dispatching to npu_fused_infer_attention_score."""
 
@@ -1569,6 +1592,11 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 block_table.shape[1] * block_size,
                 self.graph_index_history_max_kv,
             )
+            triton_ops = _get_triton_gather_index_history() if device.type == "npu" else None
+            if triton_ops is not None:
+                supports_fn, kernel_fn = triton_ops
+                if supports_fn(index_cache, block_table, kv_seq_lens, num_seqs, max_kv):
+                    return kernel_fn(index_cache, block_table, kv_seq_lens, num_seqs, max_kv)
             num_blocks = (max_kv + block_size - 1) // block_size
             out = torch.empty(num_seqs, max_kv, width, dtype=index_cache.dtype, device=device)
             flat = index_cache.view(-1, width)
@@ -1583,6 +1611,11 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         kv_lens = kv_seq_lens[:num_seqs].to(torch.int64)
 
         max_kv = int(kv_lens.max().item()) if num_seqs > 0 else 0
+        triton_ops = _get_triton_gather_index_history() if device.type == "npu" else None
+        if triton_ops is not None:
+            supports_fn, kernel_fn = triton_ops
+            if supports_fn(index_cache, block_table, kv_lens, num_seqs, max_kv):
+                return kernel_fn(index_cache, block_table, kv_lens, num_seqs, max_kv)
         flat = index_cache.view(-1, width)
         bt = block_table[:num_seqs].to(torch.int64)
         out = torch.zeros(num_seqs, max_kv, width, dtype=index_cache.dtype, device=device)
