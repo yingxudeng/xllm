@@ -71,14 +71,26 @@ def attention_latent_all_to_all_dp_tp(
     local_tokens = attention_by_owner.shape[0]
     if local_tokens <= 0 or padded_tokens < local_tokens:
         raise ValueError("invalid local/padded token count")
-    padded = attention_by_owner.new_zeros((padded_tokens, layout.owner_local_heads, layout.kv_lora_rank))
-    padded[:local_tokens].copy_(attention_by_owner)
-    packed = (
-        padded.reshape(padded_tokens, dp_size, layout.local_heads, layout.kv_lora_rank)
-        .permute(1, 0, 2, 3)
-        .reshape(dp_size * padded_tokens, layout.local_heads, layout.kv_lora_rank)
-        .contiguous()
-    )
+    packed: torch.Tensor | None = None
+    if attention_by_owner.device.type == "npu":
+        from xllm.python.kernels_npu.triton.attn_dp_pack import triton_pack_attention_latent_dp_tp
+
+        packed = triton_pack_attention_latent_dp_tp(
+            attention_by_owner,
+            dp_size,
+            padded_tokens,
+            layout.local_heads,
+            layout.kv_lora_rank,
+        )
+    if packed is None:
+        padded = attention_by_owner.new_zeros((padded_tokens, layout.owner_local_heads, layout.kv_lora_rank))
+        padded[:local_tokens].copy_(attention_by_owner)
+        packed = (
+            padded.reshape(padded_tokens, dp_size, layout.local_heads, layout.kv_lora_rank)
+            .permute(1, 0, 2, 3)
+            .reshape(dp_size * padded_tokens, layout.local_heads, layout.kv_lora_rank)
+            .contiguous()
+        )
     received = torch.empty_like(packed)
     distributed.all_to_all_single(received, packed, "dp")
     # Equal received chunks are already in source-owner row order.
@@ -117,22 +129,34 @@ def quantized_value_all_to_all_dp_tp(
         raise ValueError("C3 per-token scales and quantized V must use the same device")
     shard_features = layout.local_heads * v_head_dim
 
-    padded_value = quantized_value_by_owner.new_zeros((padded_tokens, features))
-    padded_value[:local_tokens].copy_(quantized_value_by_owner)
-    padded_scale = pertoken_scale.new_ones((padded_tokens,))
-    padded_scale[:local_tokens].copy_(pertoken_scale)
-    scale_bytes = padded_scale.contiguous().view(torch.uint8).reshape(padded_tokens, 4)
-    payload_width = shard_features + scale_bytes.shape[-1]
-    packed = torch.empty(
-        (dp_size * padded_tokens, payload_width),
-        dtype=torch.uint8,
-        device=quantized_value_by_owner.device,
-    )
-    for shard in range(dp_size):
-        target = packed.narrow(0, shard * padded_tokens, padded_tokens)
-        feature_slice = padded_value.narrow(1, shard * shard_features, shard_features)
-        target[:, :shard_features].copy_(feature_slice.view(torch.uint8))
-        target[:, shard_features:].copy_(scale_bytes)
+    packed: torch.Tensor | None = None
+    if quantized_value_by_owner.device.type == "npu":
+        from xllm.python.kernels_npu.triton.attn_dp_pack import triton_pack_quantized_value_dp_tp
+
+        packed = triton_pack_quantized_value_dp_tp(
+            quantized_value_by_owner,
+            pertoken_scale,
+            dp_size,
+            padded_tokens,
+            shard_features,
+        )
+    if packed is None:
+        padded_value = quantized_value_by_owner.new_zeros((padded_tokens, features))
+        padded_value[:local_tokens].copy_(quantized_value_by_owner)
+        padded_scale = pertoken_scale.new_ones((padded_tokens,))
+        padded_scale[:local_tokens].copy_(pertoken_scale)
+        scale_bytes = padded_scale.contiguous().view(torch.uint8).reshape(padded_tokens, 4)
+        payload_width = shard_features + scale_bytes.shape[-1]
+        packed = torch.empty(
+            (dp_size * padded_tokens, payload_width),
+            dtype=torch.uint8,
+            device=quantized_value_by_owner.device,
+        )
+        for shard in range(dp_size):
+            target = packed.narrow(0, shard * padded_tokens, padded_tokens)
+            feature_slice = padded_value.narrow(1, shard * shard_features, shard_features)
+            target[:, :shard_features].copy_(feature_slice.view(torch.uint8))
+            target[:, shard_features:].copy_(scale_bytes)
 
     received = torch.empty_like(packed)
     distributed.all_to_all_single(received, packed, "dp")
