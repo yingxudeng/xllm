@@ -86,9 +86,35 @@ class Glm5DSparkConfig(Qwen3DSparkConfig):
             raise ValueError("MLA DSpark does not support attention bias")
 
 
+def _load_triton_dspark_rope():
+    try:
+        from xllm.python.kernels_npu.triton.dspark_rope import (
+            supports_triton_dspark_interleaved_rope,
+            triton_dspark_interleaved_rope,
+        )
+    except Exception:
+        return None
+    return supports_triton_dspark_interleaved_rope, triton_dspark_interleaved_rope
+
+
+_TRITON_DSPARK_ROPE = None
+_TRITON_DSPARK_ROPE_CHECKED = False
+
+
 def _apply_rope(value: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, interleaved: bool) -> torch.Tensor:
     if not interleaved:
         return apply_rotary_half(value, cos, sin)
+    global _TRITON_DSPARK_ROPE, _TRITON_DSPARK_ROPE_CHECKED
+    if value.device.type == "npu":
+        if not _TRITON_DSPARK_ROPE_CHECKED:
+            _TRITON_DSPARK_ROPE = _load_triton_dspark_rope()
+            _TRITON_DSPARK_ROPE_CHECKED = True
+        if _TRITON_DSPARK_ROPE is not None:
+            supports_fn, kernel_fn = _TRITON_DSPARK_ROPE
+            if supports_fn(value, cos, sin):
+                return kernel_fn(value, cos, sin)
+    if value.numel() == 0:
+        return value.clone()
     pairs = value.reshape(*value.shape[:-1], -1, 2)
     first, second = pairs.unbind(-1)
     cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
