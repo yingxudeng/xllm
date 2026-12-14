@@ -1285,6 +1285,33 @@ class DeepseekV3Indexer(nn.Module):
         kernels.npu_inplace_partial_rotary_mul(rope_input, cos, sin, 0, self.rope_dim)
         return value
 
+    def _apply_half_partial_rope(
+        self,
+        value: torch.Tensor,
+        cos_sin: tuple[torch.Tensor, torch.Tensor],
+        label: str,
+    ) -> torch.Tensor:
+        """Apply half-split partial RoPE to ``value[..., :rope_dim]``, fusing in-place on NPU."""
+        _validate_rope_cos_sin(cos_sin, value, self.rope_dim, False, label)
+        if value.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.partial_rotary_half import (
+                    can_use_partial_rotary_half_inplace,
+                    partial_rotary_half_inplace,
+                )
+            except ImportError:
+                can_use_partial_rotary_half_inplace = None
+            else:
+                cos, sin = cos_sin
+                if can_use_partial_rotary_half_inplace(value, cos, sin, self.rope_dim):
+                    return partial_rotary_half_inplace(value, cos, sin, self.rope_dim)
+        pe, nope = torch.split(value, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1)
+        if value.ndim == 2:
+            pe = apply_rotary_half(pe.unsqueeze(1), *cos_sin).squeeze(1)
+        else:
+            pe = apply_rotary_half(pe, *cos_sin)
+        return torch.cat([pe, nope], dim=-1)
+
     def refresh_key_cache(
         self, hidden: torch.Tensor, ctx: MlaIndexContext, cos_sin: tuple[torch.Tensor, torch.Tensor]
     ) -> None:
@@ -1300,10 +1327,7 @@ class DeepseekV3Indexer(nn.Module):
         if self.indexer_rope_interleave:
             k = self._apply_interleaved_rope(k, cos_sin)
         else:
-            _validate_rope_cos_sin(cos_sin, k, self.rope_dim, False, "indexer cache K")
-            k_pe, k_nope = torch.split(k, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1)
-            k_pe = apply_rotary_half(k_pe.unsqueeze(1), *cos_sin).squeeze(1)
-            k = torch.cat([k_pe, k_nope], dim=-1)
+            k = self._apply_half_partial_rope(k, cos_sin, "indexer cache K")
         if ctx.cp_context is not None:
             # Only the padded K rows obey the equal-size CP gather contract.
             k = cp_gather_kv(k, ctx.cp_context).contiguous()
@@ -1333,10 +1357,7 @@ class DeepseekV3Indexer(nn.Module):
         q = q.view(-1, self.n_head, self.head_dim)
         if self.indexer_rope_interleave:
             return self._apply_interleaved_rope(q, cos_sin)
-        _validate_rope_cos_sin(cos_sin, q, self.rope_dim, False, "indexer query")
-        q_pe, q_nope = torch.split(q, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1)
-        q_pe = apply_rotary_half(q_pe, *cos_sin)
-        return torch.cat([q_pe, q_nope], dim=-1)
+        return self._apply_half_partial_rope(q, cos_sin, "indexer query")
 
     def select_qli(
         self,
