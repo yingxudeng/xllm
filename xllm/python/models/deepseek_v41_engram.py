@@ -492,6 +492,32 @@ ENGRAM_STORAGE_FP8 = "fp8"
 ENGRAM_STORAGE_INT8 = "int8"
 
 
+_QUAROT_BLOCK_SIZE = 32
+
+
+def _compact_quarot_rotation(q: torch.Tensor, block_size: int = _QUAROT_BLOCK_SIZE) -> torch.Tensor:
+    """Compact repeated block-diagonal QuaRot matrices to a single block.
+
+    Standard QuaRot checkpoints store ``I_k kron B`` where ``B`` is a dense
+    ``[32, 32]`` orthogonal block. Detecting exact block-diagonal structure on
+    CPU avoids keeping a dense ``[H, H]`` FP32 copy in device HBM and cuts
+    unrotation FLOPs by ``H / 32`` while remaining bitwise identical for
+    arbitrary dense rotations (which are returned unchanged).
+    """
+    if q.ndim != 2 or q.shape[0] != q.shape[1] or q.shape[0] <= block_size or q.shape[0] % block_size != 0:
+        return q
+    num_blocks = q.shape[0] // block_size
+    blocks = q.view(num_blocks, block_size, num_blocks, block_size)
+    diag = blocks.diagonal(dim1=0, dim2=2).permute(2, 0, 1)
+    first_block = diag[0]
+    if not torch.equal(diag, first_block.unsqueeze(0).expand_as(diag)):
+        return q
+    off_diag_mask = ~torch.eye(num_blocks, dtype=torch.bool, device=q.device)
+    if blocks.permute(0, 2, 1, 3)[off_diag_mask].count_nonzero().item() != 0:
+        return q
+    return first_block.contiguous()
+
+
 def load_quarot_gate_unrotate(model_path: str, device: torch.device) -> torch.Tensor | None:
     config_path = os.path.join(str(model_path), "config.json")
     try:
@@ -504,7 +530,7 @@ def load_quarot_gate_unrotate(model_path: str, device: torch.device) -> torch.Te
     quarot_path = os.path.join(str(model_path), "optional", "quarot.safetensors")
     from safetensors.torch import load_file
 
-    q = load_file(quarot_path, device="cpu")["global_rotation"]
+    q = _compact_quarot_rotation(load_file(quarot_path, device="cpu")["global_rotation"])
     return q.t().contiguous().to(device=device, dtype=torch.float32)
 
 
@@ -688,7 +714,8 @@ class Engram(nn.Module):
         # The gate needs the original basis; wkv already produces rotated values.
         gate_hidden = hidden
         if self.gate_unrotate is not None:
-            gate_hidden = hidden @ self.gate_unrotate
+            rotation_width = self.gate_unrotate.shape[0]
+            gate_hidden = (hidden.reshape(-1, rotation_width) @ self.gate_unrotate).reshape_as(hidden)
         hidden_rms = torch.rsqrt(gate_hidden.square().mean(-1) + self.eps)
         key_rms = torch.rsqrt(keys.square().mean(-1) + self.eps)
         dot = (gate_hidden * self.q_weight.float() * self.k_weight.float() * keys).sum(-1)
