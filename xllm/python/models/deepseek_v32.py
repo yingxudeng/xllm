@@ -755,6 +755,10 @@ class DeepseekV3MLP(nn.Module):
         return out
 
 
+def _mlapo_v2_enabled(fused_mla_decode: bool) -> bool:
+    return fused_mla_decode and os.environ.get("XLLM_ENABLE_MLAPO_V2", "1") == "1" and kernels.has_mla_preprocess_v2()
+
+
 class DeepseekV3MLAAttention(Attention):
     """Absorbed-MLA attention. KV cache stores latent (kv_lora) + rope."""
 
@@ -848,11 +852,7 @@ class DeepseekV3MLAAttention(Attention):
         self.indexer = self._make_indexer(device)
 
     def _mlapo_enabled(self) -> bool:
-        return (
-            self._use_fused_mla_decode
-            and os.environ.get("XLLM_ENABLE_MLAPO_V2") == "1"
-            and kernels.has_mla_preprocess_v2()
-        )
+        return _mlapo_v2_enabled(self._use_fused_mla_decode)
 
     def _init_a_projections(self, device: torch.device) -> None:
         cfg = self.cfg
