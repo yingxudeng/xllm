@@ -112,7 +112,7 @@ def _indexer_score(
     index_k: torch.Tensor,
     weights: torch.Tensor,
 ) -> torch.Tensor:
-    score = torch.einsum("shd,td->sht", q.float(), index_k.float())
+    score = torch.matmul(q.float(), index_k.float().transpose(-1, -2))
     score = score.relu_() * weights.float().unsqueeze(-1)
     return score.sum(dim=1)
 
@@ -686,7 +686,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
 
             for tile_start in range(0, q_len, _ATTENTION_QUERY_TILE):
                 tile_end = min(tile_start + _ATTENTION_QUERY_TILE, q_len)
-                scores = torch.einsum("shd,nd->shn", q_seq[tile_start:tile_end].to(torch.float32), kv_cat_f)
+                scores = torch.matmul(q_seq[tile_start:tile_end].to(torch.float32), kv_cat_f.transpose(-1, -2))
                 scores = scores * scale
                 scores = scores.masked_fill(~row_mask[tile_start:tile_end].unsqueeze(1), float("-inf"))
                 row_max = scores.amax(dim=-1).clamp_min(_NEG_INF_FLOOR)
@@ -694,7 +694,7 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 sum_exp = probs.sum(dim=-1)
                 if sinks is not None:
                     sum_exp = sum_exp + torch.exp(sinks - row_max)
-                tile_out = torch.einsum("shn,nd->shd", probs, kv_cat_f)
+                tile_out = torch.matmul(probs, kv_cat_f)
                 # Empty-DP queries have no visible values and no required sink.
                 tile_out = tile_out / sum_exp.clamp_min(torch.finfo(torch.float32).tiny).unsqueeze(-1)
                 out[token_offset + tile_start : token_offset + tile_end] = tile_out.to(q.dtype)
