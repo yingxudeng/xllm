@@ -81,6 +81,23 @@ class CSA2SharedRuntime:
     candidates: list[torch.Tensor | None] | None = None
 
 
+_CSA2_TRITON_INTERLEAVED_ROPE: Any = False
+
+
+def _get_csa2_triton_interleaved_rope() -> Any:
+    global _CSA2_TRITON_INTERLEAVED_ROPE
+    if _CSA2_TRITON_INTERLEAVED_ROPE is False:
+        import importlib.util
+
+        if importlib.util.find_spec("triton") is None:
+            _CSA2_TRITON_INTERLEAVED_ROPE = None
+        else:
+            from xllm.python.kernels_npu.triton.interleaved_rope import apply_interleaved_rope_triton
+
+            _CSA2_TRITON_INTERLEAVED_ROPE = apply_interleaved_rope_triton
+    return None if _CSA2_TRITON_INTERLEAVED_ROPE is False else _CSA2_TRITON_INTERLEAVED_ROPE
+
+
 def apply_interleaved_rope(
     x: torch.Tensor,
     positions: torch.Tensor,
@@ -88,6 +105,17 @@ def apply_interleaved_rope(
     inverse: bool = False,
 ) -> torch.Tensor:
     half = cos_sin_cache.size(-1) // 2
+    if (
+        x.device.type == "npu"
+        and x.numel() > 0
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and half > 0
+        and (half & (half - 1)) == 0
+        and x.size(-1) >= 2 * half
+    ):
+        triton_fn = _get_csa2_triton_interleaved_rope()
+        if triton_fn is not None:
+            return triton_fn(x, positions, cos_sin_cache, inverse=inverse)
     rows = cos_sin_cache.index_select(0, positions.reshape(-1).to(torch.int64))
     cos = rows[..., :half].to(torch.float32)
     sin = rows[..., half:].to(torch.float32)
