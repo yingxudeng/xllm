@@ -592,10 +592,20 @@ class DeepseekV41MoE(nn.Module):
         x: torch.Tensor,
         input_ids: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        scores = F.linear(x.float(), self.gate.weight.float())
-        scores = F.softplus(scores).sqrt()
+        raw_logits = F.linear(x.float(), self.gate.weight.float())
+        has_vl_bias = input_ids is not None and self.gate_bias_vl_loaded
+        if (
+            not has_vl_bias
+            and raw_logits.device.type == "npu"
+            and raw_logits.size(0) >= _V41_ROUTING_TRITON_MIN_TOKENS
+            and _v41_in_acl_graph()
+        ):
+            triton_fn = _get_v41_triton_routing_act()
+            if triton_fn is not None:
+                return triton_fn(raw_logits, self.e_score_correction_bias)
+        scores = F.softplus(raw_logits).sqrt()
         bias = self.e_score_correction_bias
-        if input_ids is not None and self.gate_bias_vl_loaded:
+        if has_vl_bias:
             image_mask = input_ids.reshape(-1) == self.image_token_id
             bias = torch.where(image_mask.unsqueeze(-1), self.gate_bias_vl, self.e_score_correction_bias)
         return scores + bias, scores
@@ -630,6 +640,30 @@ class DeepseekV41MoE(nn.Module):
             _distributed.moe_ep_all_reduce(y)
         y += _swiglu_clamped(x, self.shared_w1(x), self.shared_w3(x), self.shared_w2, self.swiglu_limit).float()
         return scatter_state.scatter(y.type_as(x)).view(shape)
+
+
+def _v41_in_acl_graph() -> bool:
+    from xllm.python.model_executor.forward_context import in_acl_graph
+
+    return in_acl_graph()
+
+
+_V41_ROUTING_TRITON_MIN_TOKENS = 8
+_V41_TRITON_ROUTING_ACT: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None | bool = False
+
+
+def _get_v41_triton_routing_act() -> Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None:
+    global _V41_TRITON_ROUTING_ACT
+    if _V41_TRITON_ROUTING_ACT is False:
+        import importlib.util
+
+        if importlib.util.find_spec("triton") is None:
+            _V41_TRITON_ROUTING_ACT = None
+        else:
+            from xllm.python.kernels_npu.triton.moe_routing import softplus_sqrt_bias_triton
+
+            _V41_TRITON_ROUTING_ACT = softplus_sqrt_bias_triton
+    return None if _V41_TRITON_ROUTING_ACT is False else _V41_TRITON_ROUTING_ACT
 
 
 class DeepseekV41DecoderLayer(nn.Module):
