@@ -207,6 +207,12 @@ def cp_shard_rows(x: torch.Tensor, ctx: CpContext) -> torch.Tensor:
 
     Padding rows are zeroed. Returns ``[total_local, ...]``.
     """
+    if x.device.type == "npu":
+        from xllm.python.kernels_npu.triton.cp_shard import triton_cp_shard_rows
+
+        fused = triton_cp_shard_rows(x, ctx.shard_gather_index, ctx.shard_valid_mask)
+        if fused is not None:
+            return fused
     local = x.index_select(0, ctx.shard_gather_index)
     # Always apply the mask. Guarding on
     # ``bool(mask.all())`` would force a device->host sync on the prefill
@@ -223,6 +229,12 @@ def cp_zero_fill_local_rows(x: torch.Tensor, ctx: CpContext, *, leading_seq_dim:
     ``leading_seq_dim`` selects whether the row axis is dim 0 (packed) or 1
     ([batch, local_seq, ...]).
     """
+    if x.device.type == "npu":
+        from xllm.python.kernels_npu.triton.cp_shard import triton_cp_zero_fill_local_rows
+
+        fused = triton_cp_zero_fill_local_rows(x, ctx.shard_valid_mask, leading_seq_dim=leading_seq_dim)
+        if fused is not None:
+            return fused
     return x.masked_fill(~_shard_valid_mask_view(x, ctx, row_dim=1 if leading_seq_dim else 0), 0)
 
 
