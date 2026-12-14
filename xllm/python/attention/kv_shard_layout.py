@@ -66,6 +66,22 @@ class KVShardLayout:
         return full_blocks * physical + owned_in_remainder
 
     def localize_slots(self, logical_slots: torch.Tensor) -> torch.Tensor:
+        if logical_slots.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.dcp_kv_shard import (
+                    supports_triton_dcp_slot_ops,
+                    triton_localize_slots,
+                )
+
+                if supports_triton_dcp_slot_ops(logical_slots, self.physical_block_size, self.dcp_size):
+                    return triton_localize_slots(
+                        logical_slots,
+                        self.physical_block_size,
+                        self.dcp_size,
+                        self.dcp_rank,
+                    )
+            except Exception:
+                pass
         valid_slots = logical_slots >= 0
         safe_slots = logical_slots.clamp_min(0)
         logical_offsets = torch.remainder(safe_slots, self.logical_block_size)
@@ -96,6 +112,22 @@ class KVShardLayout:
         columns next to the top-k ones; packing the whole row keeps that tail in
         the same run instead of leaving it behind the ``-1`` padding.
         """
+        if logical_slots.device.type == "npu" and logical_slots.ndim >= 1:
+            try:
+                from xllm.python.kernels_npu.triton.dcp_kv_shard import (
+                    supports_triton_dcp_slot_ops,
+                    triton_pack_owned_slots,
+                )
+
+                if supports_triton_dcp_slot_ops(logical_slots, self.physical_block_size, self.dcp_size):
+                    return triton_pack_owned_slots(
+                        logical_slots,
+                        self.physical_block_size,
+                        self.dcp_size,
+                        self.dcp_rank,
+                    )
+            except Exception:
+                pass
         localized = self.localize_slots(logical_slots)
         width = int(localized.shape[-1])
         original_order = torch.arange(
