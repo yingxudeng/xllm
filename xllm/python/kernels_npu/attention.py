@@ -65,8 +65,12 @@ class FiaVisibility:
         sliding_window: int = 0,
         decode_workspace: bool = False,
         borrow: bool = False,
+        input_layout: str = "BNSD",
     ) -> dict[str, object]:
-        query_width = query.shape[2] if query.ndim == 4 else query.shape[0] // kv_lengths.numel()
+        if query.ndim == 4:
+            query_width = query.shape[1] if input_layout == "BSND" else query.shape[2]
+        else:
+            query_width = query.shape[0] // kv_lengths.numel()
         shared_workspace = decode_workspace and shares_execution_workspace()
         if isinstance(key_positions_or_capacity, int):
             key_positions, kv_capacity = None, key_positions_or_capacity
@@ -108,10 +112,11 @@ class FiaVisibility:
         return {"atten_mask": borrow_acl_graph_tensor(mask) if borrow else mask}
 
     @staticmethod
-    def workspace(query: torch.Tensor, kv_capacity: int) -> dict[str, object]:
+    def workspace(query: torch.Tensor, kv_capacity: int, *, input_layout: str = "BNSD") -> dict[str, object]:
+        query_width = query.shape[1] if input_layout == "BSND" else query.shape[2]
         return {
             "atten_mask": torch.empty(
-                (query.shape[0], 1, query.shape[2], kv_capacity), dtype=torch.bool, device=query.device
+                (query.shape[0], 1, query_width, kv_capacity), dtype=torch.bool, device=query.device
             ),
         }
 

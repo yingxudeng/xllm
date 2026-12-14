@@ -1781,18 +1781,38 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             self._windowed_block_tables[cache_key] = table
         return table
 
+    def _device_length_query_and_layout(
+        self, q_3d: torch.Tensor, num_requests: int, query_width: int
+    ) -> tuple[torch.Tensor, str]:
+        # Multi-token device-length steps (e.g. speculative verification and
+        # multi-token draft/windowed prefill) stay in contiguous BSND to avoid
+        # two transpose copies per layer. Single-token decode stays in BNSD
+        # where transpose(1, 2) is a zero-copy view and D=256 FIA is faster.
+        query = q_3d.view(num_requests, query_width, self.num_heads, self.head_dim)
+        if query_width > 1:
+            return query, "BSND"
+        return query.transpose(1, 2), "BNSD"
+
+    def _flatten_device_length_output(self, output: torch.Tensor, num_tokens: int, input_layout: str) -> torch.Tensor:
+        if input_layout == "BSND":
+            return output.reshape(num_tokens, self.num_heads * self.head_dim)
+        return output.transpose(1, 2).reshape(num_tokens, self.num_heads * self.head_dim)
+
     def _bounded_paged_graph_attention(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
         prepared: _PreparedPagedAttention,
+        *,
+        input_layout: str = "BNSD",
     ) -> torch.Tensor:
         block_size = key.size(1)
         context = get_forward_context()
         graph_context = context.acl_graph
         assert context.execution_state is not None
         workspace_rows = prepared.workspace_query_capacity or query.shape[0]
+        query_width = query.shape[1] if input_layout == "BSND" else query.shape[2]
         translated_table = self._translate_full_block_table(self._prepared_full_block_table(prepared))
 
         def _allocate_workspace() -> torch.Tensor:
@@ -1804,14 +1824,14 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 query=workspace_query,
                 key=key,
                 value=value,
-                **self._fia_visibility.workspace(workspace_query, prepared.kv_capacity),
+                **self._fia_visibility.workspace(workspace_query, prepared.kv_capacity, input_layout=input_layout),
                 block_table=workspace_table,
                 actual_seq_lengths=[prepared.query_lengths[0]] * workspace_rows,
                 actual_seq_lengths_kv=[prepared.kv_capacity] * workspace_rows,
                 num_heads=self.num_heads,
                 num_key_value_heads=self.num_kv_heads,
                 scale=self.scale,
-                input_layout="BNSD",
+                input_layout=input_layout,
                 block_size=block_size,
                 softmax_lse_flag=False,
             )
@@ -1828,7 +1848,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             state = PagedAttentionGraphState(
                 workspace=(
                     get_execution_workspace(
-                        ("BOUNDED_FIA_WORKSPACE", workspace_rows, query.shape[2], prepared.kv_capacity),
+                        ("BOUNDED_FIA_WORKSPACE", workspace_rows, query_width, prepared.kv_capacity, input_layout),
                         _allocate_workspace,
                     )
                     if prepared.workspace_query_capacity
@@ -1836,7 +1856,10 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 ),
                 output=None
                 if context.execution_state.serial_buffers is not None
-                else get_execution_buffer(("BOUNDED_FIA_OUTPUT", query.shape[0]), lambda: torch.empty_like(query)),
+                else get_execution_buffer(
+                    ("BOUNDED_FIA_OUTPUT", query.shape[0], query_width, input_layout),
+                    lambda: torch.empty_like(query),
+                ),
                 lse=get_execution_buffer(
                     ("BOUNDED_FIA_LSE", query.shape[0]),
                     lambda: torch.empty(0, device=query.device, dtype=query.dtype),
@@ -1869,6 +1892,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 causal=self.causal and getattr(self._metadata, "is_causal", True),
                 decode_workspace=not self._paged_prefill,
                 borrow=borrow_buffers,
+                input_layout=input_layout,
             ),
             "block_table": state.block_table,
             "actual_seq_lengths": state.query,
@@ -1876,7 +1900,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             "num_heads": self.num_heads,
             "num_key_value_heads": self.num_kv_heads,
             "scale": self.scale,
-            "input_layout": "BNSD",
+            "input_layout": input_layout,
             "block_size": block_size,
             "softmax_lse_flag": False,
             "workspace": state.workspace,
@@ -1941,13 +1965,14 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                     key_positions = window_positions
                     kv_lengths = [window_positions.shape[-1]] * len(widths)
                 # CANN's TND split-fuse interface only accepts compressed
-                # causal masks. BNSD supports the explicit non-causal tail
-                # mask and the same paged KV without a Host length readback.
-                query = q_3d.view(len(widths), widths[0], self.num_heads, self.head_dim)
-                query = query.transpose(1, 2).contiguous()
+                # causal masks. Batched BSND/BNSD supports the explicit live
+                # tail mask and the same paged KV without a Host length readback.
+                query, input_layout = self._device_length_query_and_layout(q_3d, len(widths), widths[0])
                 if update_kv_bound:
-                    output = self._bounded_paged_graph_attention(query, k_flat, v_flat, prepared)
-                    return output.transpose(1, 2).reshape(num_tokens, self.num_heads * self.head_dim)
+                    output = self._bounded_paged_graph_attention(
+                        query, k_flat, v_flat, prepared, input_layout=input_layout
+                    )
+                    return self._flatten_device_length_output(output, num_tokens, input_layout)
                 output, _ = self._fused_attention(
                     query,
                     k_flat,
@@ -1958,6 +1983,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                         key_positions,
                         causal=self.causal and getattr(metadata, "is_causal", True),
                         sliding_window=self.sliding_window,
+                        input_layout=input_layout,
                     ),
                     block_table=block_table,
                     actual_seq_lengths=widths,
@@ -1965,11 +1991,11 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                     num_heads=self.num_heads,
                     num_key_value_heads=self.num_kv_heads,
                     scale=self.scale,
-                    input_layout="BNSD",
+                    input_layout=input_layout,
                     block_size=block_size,
                     softmax_lse_flag=False,
                 )
-                return output.transpose(1, 2).reshape(num_tokens, self.num_heads * self.head_dim)
+                return self._flatten_device_length_output(output, num_tokens, input_layout)
             k_3d, v_3d = k_flat, v_flat
             block_table = self._block_table_i32
             kv_lengths = self._actual_seq_kv
@@ -2099,12 +2125,12 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             # preparation. Capture fixed Host capacities and mask their tail
             # from the live Slot lengths, including inside ACL graph replay.
             shared_workspace = shares_execution_workspace()
-            query = q_3d.view(num_requests, query_width, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
+            query, input_layout = self._device_length_query_and_layout(q_3d, num_requests, query_width)
             if shared_workspace and not getattr(metadata, "fixed_graph_kv_bound", False):
                 # FIA reads every captured KV position even when the mask
                 # hides it, so replay must refresh the Host upper bounds.
-                output = self._bounded_paged_graph_attention(query, k_flat, v_flat, prepared)
-                return output.transpose(1, 2).reshape(num_tokens, self.num_heads * self.head_dim)
+                output = self._bounded_paged_graph_attention(query, k_flat, v_flat, prepared, input_layout=input_layout)
+                return self._flatten_device_length_output(output, num_tokens, input_layout)
             output, _ = self._fused_attention(
                 query,
                 k_flat,
@@ -2115,6 +2141,7 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                     prepared.kv_capacity,
                     causal=self.causal,
                     decode_workspace=True,
+                    input_layout=input_layout,
                 ),
                 block_table=self._block_table_i32,
                 actual_seq_lengths=query_lengths,
@@ -2122,11 +2149,11 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
                 num_heads=self.num_heads,
                 num_key_value_heads=self.num_kv_heads,
                 scale=self.scale,
-                input_layout="BNSD",
+                input_layout=input_layout,
                 block_size=block_size,
                 softmax_lse_flag=False,
             )
-            return output.transpose(1, 2).reshape(num_tokens, self.num_heads * self.head_dim)
+            return self._flatten_device_length_output(output, num_tokens, input_layout)
 
         context = get_forward_context()
         graph_context = context.acl_graph
