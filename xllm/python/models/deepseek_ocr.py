@@ -191,8 +191,22 @@ def _add_decomposed_rel_pos(
     rw = _get_rel_pos(q_w, k_w, rel_pos_w)
     bsz, _, dim = q.shape
     r_q = q.reshape(bsz, q_h, q_w, dim)
-    rel_h = torch.einsum("bhwc,hkc->bhwk", r_q, rh)
-    rel_w = torch.einsum("bhwc,wkc->bhwk", r_q, rw)
+    rel_h = (
+        torch.matmul(
+            r_q.permute(1, 0, 2, 3).reshape(q_h, bsz * q_w, dim),
+            rh.transpose(-1, -2),
+        )
+        .reshape(q_h, bsz, q_w, k_h)
+        .permute(1, 0, 2, 3)
+    )
+    rel_w = (
+        torch.matmul(
+            r_q.permute(2, 0, 1, 3).reshape(q_w, bsz * q_h, dim),
+            rw.transpose(-1, -2),
+        )
+        .reshape(q_w, bsz, q_h, k_w)
+        .permute(1, 2, 0, 3)
+    )
     return rel_h.reshape(bsz, q_h * q_w, k_h, 1), rel_w.reshape(bsz, q_h * q_w, 1, k_w)
 
 
