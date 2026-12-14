@@ -141,7 +141,7 @@ class Qwen3VLForConditionalGenerationBase : public torch::nn::Module {
 
   torch::Tensor get_input_embeddings(const torch::Tensor input_ids,
                                      ModelParams& input_params) {
-    const auto& mm_data = input_params.multimodal->mm_data;
+    auto& mm_data = input_params.multimodal->mm_data;
     auto inputs_embeds = language_model_->get_input_embeddings(input_ids);
     if (!mm_data.valid()) {
       return inputs_embeds;
@@ -149,16 +149,18 @@ class Qwen3VLForConditionalGenerationBase : public torch::nn::Module {
     const size_t num_deepstacks =
         model_args_.mm_deepstack_visual_indexes().size();
     std::vector<torch::Tensor> deepstack_input_embeds;
-    deepstack_input_embeds.resize(num_deepstacks);
-    for (auto& deepstack : deepstack_input_embeds) {
-      deepstack = torch::zeros_like(inputs_embeds);
-    }
     auto merge_modality = [&](const std::string& embed_key,
                               const std::string& mask_key) {
       auto emb = mm_data.get<torch::Tensor>(embed_key);
       if (!emb.has_value()) return;
       auto mask = mm_data.get<torch::Tensor>(mask_key);
       if (!mask.has_value()) return;
+      if (deepstack_input_embeds.empty() && num_deepstacks > 0) {
+        deepstack_input_embeds.reserve(num_deepstacks);
+        for (size_t idx = 0; idx < num_deepstacks; ++idx) {
+          deepstack_input_embeds.emplace_back(torch::zeros_like(inputs_embeds));
+        }
+      }
       auto [embedding, deepstacks] = split_multimodal_embedding(emb.value());
       inputs_embeds =
           merge_multimodal_embeddings(inputs_embeds, embedding, mask.value());
@@ -170,6 +172,7 @@ class Qwen3VLForConditionalGenerationBase : public torch::nn::Module {
 
     merge_modality("image|embedding", "image|mask");
     merge_modality("video|embedding", "video|mask");
+    mm_data.replace({});
     input_params.multimodal->deep_stacks = std::move(deepstack_input_embeds);
     return inputs_embeds;
   }
