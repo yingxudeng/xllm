@@ -354,7 +354,76 @@ class VisionMLP(nn.Module):
         # the gated multiply. gate is upper-clamped only; up is +/- clamped.
         self.swiglu_limit = cfg.swiglu_limit
 
+    def _fused_gate_up_params(self) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        w_gate = self.gate_proj.weight
+        w_up = self.up_proj.weight
+        b_gate = self.gate_proj.bias
+        b_up = self.up_proj.bias
+        if (
+            w_gate.device.type != "npu"
+            or w_up.device != w_gate.device
+            or w_gate.dtype != w_up.dtype
+            or (b_gate is None) != (b_up is None)
+        ):
+            return None
+        key = (
+            w_gate.data_ptr(),
+            w_gate._version,
+            w_up.data_ptr(),
+            w_up._version,
+            None if b_gate is None else (b_gate.data_ptr(), b_gate._version),
+            None if b_up is None else (b_up.data_ptr(), b_up._version),
+        )
+        if getattr(self, "_fused_gu_key", None) != key:
+            # Pack gate and up into one contiguous storage buffer and alias both
+            # parameter views onto it so peak HBM stays unchanged.
+            inter = w_gate.shape[0]
+            with torch.no_grad():
+                w_packed = torch.cat((w_gate.detach(), w_up.detach()), dim=0).contiguous()
+                w_gate.data = w_packed[:inter]
+                w_up.data = w_packed[inter:]
+                b_packed = None
+                if b_gate is not None and b_up is not None:
+                    b_packed = torch.cat((b_gate.detach(), b_up.detach()), dim=0).contiguous()
+                    b_gate.data = b_packed[:inter]
+                    b_up.data = b_packed[inter:]
+            self._fused_gu_weight = w_packed
+            self._fused_gu_bias = b_packed
+            self._fused_gu_key = (
+                w_gate.data_ptr(),
+                w_gate._version,
+                w_up.data_ptr(),
+                w_up._version,
+                None if b_gate is None else (b_gate.data_ptr(), b_gate._version),
+                None if b_up is None else (b_up.data_ptr(), b_up._version),
+            )
+        return self._fused_gu_weight, self._fused_gu_bias
+
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
+        if hidden_state.device.type == "npu" and hidden_state.ndim == 2 and hidden_state.numel() > 0:
+            from xllm.python.model_executor.forward_context import in_acl_graph
+
+            in_graph = in_acl_graph()
+            if in_graph or hidden_state.shape[0] >= 512:
+                fused_params = self._fused_gate_up_params()
+                if fused_params is not None:
+                    w_gu, b_gu = fused_params
+                    gate_up = F.linear(hidden_state, w_gu, b_gu)
+                    if self.act_fn is F.silu:
+                        try:
+                            from xllm.python.kernels_npu.triton.vision_clamped_swiglu import (
+                                supports_triton_vision_clamped_swiglu,
+                                triton_vision_clamped_swiglu,
+                            )
+
+                            if supports_triton_vision_clamped_swiglu(gate_up, in_graph=in_graph):
+                                return self.down_proj(triton_vision_clamped_swiglu(gate_up, self.swiglu_limit))
+                        except Exception:
+                            pass
+                    gate, up = gate_up.chunk(2, dim=-1)
+                    gate = gate.clamp(min=None, max=self.swiglu_limit)
+                    up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+                    return self.down_proj(self.act_fn(gate) * up)
         gate = self.gate_proj(hidden_state)
         up = self.up_proj(hidden_state)
         gate = gate.clamp(min=None, max=self.swiglu_limit)
