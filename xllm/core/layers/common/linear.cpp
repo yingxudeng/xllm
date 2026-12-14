@@ -641,7 +641,8 @@ ColumnParallelLinearImpl::ColumnParallelLinearImpl(
   }
 }
 
-torch::Tensor ColumnParallelLinearImpl::forward(torch::Tensor input) {
+torch::Tensor ColumnParallelLinearImpl::forward(torch::Tensor input,
+                                                bool gather) {
   input = input.to(device_);
   auto bias =
       bias_.defined() ? std::optional<torch::Tensor>(bias_) : std::nullopt;
@@ -718,7 +719,7 @@ torch::Tensor ColumnParallelLinearImpl::forward(torch::Tensor input) {
 #endif
   }
 
-  if (world_size_ > 1 && gather_output_) {
+  if (world_size_ > 1 && gather_output_ && gather) {
     output = xllm::parallel_state::gather(output, process_group_);
   }
   return output;

@@ -65,7 +65,7 @@ class ColumnParallelLinearImpl : public torch::nn::Module {
 
   ColumnParallelLinearImpl(const ModelContext& context);
 
-  torch::Tensor forward(torch::Tensor input);
+  torch::Tensor forward(torch::Tensor input, bool gather = true);
 
   torch::Tensor forward_quantized(const W8A8DynamicInput& input);
 
