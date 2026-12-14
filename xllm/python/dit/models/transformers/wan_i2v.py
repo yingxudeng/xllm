@@ -62,6 +62,19 @@ def _attention(
         output = laser(query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2), head_dim**-0.5).transpose(
             1, 2
         )
+    elif query.size(1) != key.size(1) or heads >= 20 or query.size(1) <= 4096:
+        # Avoid 4 full-tensor BSND<->BNSD transposes on cross-attention and
+        # multi-head/short self-attention where native BSND wins cleanly.
+        output = torch.ops.npu.npu_fusion_attention(
+            query,
+            key,
+            value,
+            head_num=heads,
+            input_layout="BSND",
+            scale=head_dim**-0.5,
+            pre_tockens=65535,
+            next_tockens=65535,
+        )[0]
     else:
         output = torch.ops.npu.npu_fusion_attention(
             query.transpose(1, 2),
