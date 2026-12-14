@@ -25,7 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
 
-from xllm.python import distributed
+from xllm.python import distributed, kernels
 from xllm.python.layers import ColumnParallelLinear, HiddenParallelEmbedding, RMSNorm
 from xllm.python.model_executor.forward_context import LayerSynchronizer
 from xllm.python.model_loader import (
@@ -190,6 +190,8 @@ class DFlashQwen3Model(Qwen3Model):
         self.register_buffer("_fused_kv_weight", None, persistent=False)
         self.register_buffer("_fused_kv_bias", None, persistent=False)
         self.register_buffer("_k_norm_weights", None, persistent=False)
+        self.register_buffer("_k_norm_weights_dtype", None, persistent=False)
+        self.register_buffer("_k_norm_unit_weight", None, persistent=False)
 
     def _build_context_kv_buffers(self) -> None:
         kv_weights: list[torch.Tensor] = []
@@ -204,7 +206,14 @@ class DFlashQwen3Model(Qwen3Model):
             k_norm_weights.append(attention.k_norm.weight)
         self._fused_kv_weight = torch.cat(kv_weights, dim=0).detach().contiguous()
         self._fused_kv_bias = torch.cat(kv_biases, dim=0).detach().contiguous() if has_bias else None
-        self._k_norm_weights = torch.stack(k_norm_weights, dim=0).detach().float().view(self.cfg.n_layers, 1, 1, -1)
+        stacked_k_norm = torch.stack(k_norm_weights, dim=0).detach().view(self.cfg.n_layers, 1, 1, -1)
+        self._k_norm_weights = stacked_k_norm.float()
+        self._k_norm_weights_dtype = stacked_k_norm.to(dtype=self._fused_kv_weight.dtype).contiguous()
+        self._k_norm_unit_weight = torch.ones(
+            self.cfg.head_dim,
+            dtype=self._fused_kv_weight.dtype,
+            device=self._fused_kv_weight.device,
+        )
 
     def write_context_kv(
         self,
@@ -233,24 +242,43 @@ class DFlashQwen3Model(Qwen3Model):
             2,
             num_kv_heads,
             self.cfg.head_dim,
-        ).permute(2, 1, 0, 3, 4)
-        keys_fp32 = all_kv[0].float()
-        variance = keys_fp32.pow(2).mean(dim=-1, keepdim=True)
-        normalized = keys_fp32 * torch.rsqrt(variance + self.cfg.rms_norm_eps)
-        keys = (normalized * self._k_norm_weights).to(all_kv.dtype)
-        del keys_fp32, variance, normalized
-
-        flat_keys = keys.reshape(self.cfg.n_layers * num_context, num_kv_heads, self.cfg.head_dim)
-        repeated_positions = positions.to(torch.long).repeat(self.cfg.n_layers)
-        cos_sin = self.rotary.cos_sin_cache.index_select(0, repeated_positions)
+        )
+        # Gather cos/sin once for all layers and broadcast across [n_layers, N, H, D].
+        cos_sin = self.rotary.cos_sin_cache.index_select(0, positions.to(torch.long))
         cos_half, sin_half = cos_sin.chunk(2, dim=-1)
-        cos = torch.cat((cos_half, cos_half), dim=-1).unsqueeze(1)
-        sin = torch.cat((sin_half, sin_half), dim=-1).unsqueeze(1)
-        first, second = flat_keys.chunk(2, dim=-1)
-        rotated = torch.cat((-second, first), dim=-1)
-        all_keys = (flat_keys * cos + rotated * sin).view_as(keys)
-        del keys, flat_keys, repeated_positions, cos_sin, cos_half, sin_half, cos, sin, first, second, rotated
-        all_values = all_kv[1].contiguous()
+        cos = torch.cat((cos_half, cos_half), dim=-1).view(1, num_context, 1, self.cfg.head_dim)
+        sin = torch.cat((sin_half, sin_half), dim=-1).view(1, num_context, 1, self.cfg.head_dim)
+
+        raw_keys = all_kv[:, :, 0].transpose(0, 1)  # [n_layers, N, num_kv_heads, head_dim]
+        use_fused_npu = (
+            raw_keys.device.type == "npu"
+            and raw_keys.dtype in (torch.bfloat16, torch.float16)
+            and self._k_norm_weights_dtype is not None
+            and self._k_norm_unit_weight is not None
+            and getattr(kernels, "rms_norm", None) is not None
+            and getattr(kernels, "vision_rotary_mul", None) is not None
+        )
+        if use_fused_npu:
+            normed = kernels.rms_norm(
+                raw_keys.contiguous(),
+                self._k_norm_unit_weight,
+                self.cfg.rms_norm_eps,
+            )
+            keys = normed * self._k_norm_weights_dtype
+            all_keys = kernels.vision_rotary_mul(keys, cos, sin)
+            del normed, keys
+        else:
+            keys_fp32 = raw_keys.float()
+            variance = keys_fp32.pow(2).mean(dim=-1, keepdim=True)
+            normalized = keys_fp32 * torch.rsqrt(variance + self.cfg.rms_norm_eps)
+            keys = (normalized * self._k_norm_weights).to(all_kv.dtype)
+            del keys_fp32, variance, normalized
+            first, second = keys.chunk(2, dim=-1)
+            rotated = torch.cat((-second, first), dim=-1)
+            all_keys = keys * cos + rotated * sin
+            del keys, first, second, rotated
+        del raw_keys, cos_sin, cos_half, sin_half, cos, sin
+        all_values = all_kv[:, :, 1].transpose(0, 1).contiguous()
 
         for layer_id, cache in enumerate(kv_caches):
             key_cache, value_cache = cache.key, cache.value
