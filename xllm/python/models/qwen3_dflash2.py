@@ -125,11 +125,7 @@ class DFlash2CandidateSelector(nn.Module):
         anchor = anchor_token_ids.view(-1, 1, 1).expand(-1, 1, self.top_k)
         predecessor_ids = torch.cat((anchor, candidate_ids[:, :-1]), dim=1)
         predecessors = F.embedding(predecessor_ids, self.predecessor_codebook)
-        pair_scores = torch.einsum(
-            "blpr,blcr->blpc",
-            predecessors * hidden.unsqueeze(2),
-            successors,
-        )
+        pair_scores = torch.matmul(predecessors * hidden.unsqueeze(2), successors.transpose(-1, -2))
         return candidate_ids, values.unsqueeze(2) + pair_scores
 
 
