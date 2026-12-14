@@ -167,7 +167,7 @@ Qwen2VLImageProcessor::Qwen2VLImageProcessor(const ModelArgs& args)
 
 Qwen2VLImageProcessor::Qwen2VLImageProcessor(const ModelArgs& args,
                                              std::string model_path)
-    : model_path_(std::move(model_path)) {
+    : ImageProcessor(args), model_path_(std::move(model_path)) {
   image_mean_ = torch::tensor(args.mm_image_normalize_mean(),
                               torch::dtype(torch::kFloat32));
   image_std_ = torch::tensor(args.mm_image_normalize_std(),
@@ -241,7 +241,8 @@ bool Qwen2VLImageProcessor::process_image(
   }
 
   if (do_normalize_) {
-    batch_images = transforms::normalize(batch_images, image_mean_, image_std_);
+    batch_images = transforms::normalize(
+        batch_images, image_mean_, image_std_, output_dtype_);
   }
 
   if (do_rescale_) {

@@ -18,6 +18,8 @@ limitations under the License.
 #include <glog/logging.h>
 #include <torch/types.h>
 
+#include <boost/algorithm/string/predicate.hpp>
+#include <string_view>
 #include <vector>
 
 #include "core/framework/model/model_args.h"
@@ -25,12 +27,24 @@ limitations under the License.
 
 namespace xllm {
 
+inline torch::ScalarType get_pixel_output_dtype(std::string_view model_dtype) {
+  return boost::iequals(model_dtype, "bfloat16") ? torch::kBFloat16
+                                                 : torch::kFloat32;
+}
+
 class ImageProcessor {
  public:
   virtual ~ImageProcessor() = default;
 
   virtual bool process(const std::vector<torch::Tensor>& images,
                        std::vector<MMDataItem>& output_items) const = 0;
+
+ protected:
+  ImageProcessor() = default;
+  explicit ImageProcessor(const ModelArgs& args)
+      : output_dtype_(get_pixel_output_dtype(args.dtype())) {}
+
+  torch::ScalarType output_dtype_ = torch::kFloat32;
 };
 
 class ImageNoneProcessor final : public ImageProcessor {

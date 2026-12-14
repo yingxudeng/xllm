@@ -13,6 +13,17 @@ cc_test(
 
 cc_test(
   NAME
+    transforms_test
+  CPU_ONLY
+  SRCS
+    transforms_test.cpp
+  DEPS
+    :processors
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
     vision_token_scanner_test
   CPU_ONLY
   SRCS
