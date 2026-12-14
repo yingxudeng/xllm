@@ -905,12 +905,27 @@ class DeepseekOCRModel(nn.Module):
         hidden = self.embed_tokens(input_ids) if input_embedding is None else input_embedding
 
         positions = positions.to(torch.int64).contiguous()
-        rope_cos, rope_sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions)
-        if self._use_fused_rope:
-            head_dim = self.rotary.head_dim
-            num_tokens = rope_cos.size(0)
-            rope_cos = torch.cat((rope_cos, rope_cos), dim=-1).view(1, num_tokens, 1, head_dim)
-            rope_sin = torch.cat((rope_sin, rope_sin), dim=-1).view(1, num_tokens, 1, head_dim)
+        fused_rope_tables: tuple[torch.Tensor, torch.Tensor] | None = None
+        if self._use_fused_rope and positions.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.gather_full_rope import (
+                    supports_triton_gather_full_rope,
+                    triton_gather_full_rope,
+                )
+
+                if supports_triton_gather_full_rope(self.rotary.cos_sin_cache, positions):
+                    fused_rope_tables = triton_gather_full_rope(self.rotary.cos_sin_cache, positions)
+            except Exception:
+                fused_rope_tables = None
+        if fused_rope_tables is not None:
+            rope_cos, rope_sin = fused_rope_tables
+        else:
+            rope_cos, rope_sin = gather_half_rope_cos_sin(self.rotary.cos_sin_cache, positions)
+            if self._use_fused_rope:
+                head_dim = self.rotary.head_dim
+                num_tokens = rope_cos.size(0)
+                rope_cos = torch.cat((rope_cos, rope_cos), dim=-1).view(1, num_tokens, 1, head_dim)
+                rope_sin = torch.cat((rope_sin, rope_sin), dim=-1).view(1, num_tokens, 1, head_dim)
         residual: torch.Tensor | None = None
         for i, layer in enumerate(self.layers):
             hidden, residual = layer(hidden, residual, rope_cos, rope_sin)
