@@ -1205,6 +1205,15 @@ def fp8_act_qdq(x: torch.Tensor) -> torch.Tensor:
 
 
 def fp4_act_qdq_e8m0(x: torch.Tensor) -> torch.Tensor:
+    if (
+        x.device.type == "npu"
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and x.numel() > 0
+        and x.size(-1) % 32 == 0
+    ):
+        triton_fns = _get_v41_triton_fp4_qdq()
+        if triton_fns is not None:
+            return triton_fns[0](x)
     orig_dtype = x.dtype
     grouped = x.float().contiguous().unflatten(-1, (-1, 32))
     amax = grouped.abs().amax(dim=-1).clamp_min(_FP4_E8M0_AMAX_FLOOR)
@@ -1215,6 +1224,15 @@ def fp4_act_qdq_e8m0(x: torch.Tensor) -> torch.Tensor:
 
 
 def fp4_act_qdq_e4m3_scale(x: torch.Tensor) -> torch.Tensor:
+    if (
+        x.device.type == "npu"
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and x.numel() > 0
+        and x.size(-1) % 16 == 0
+    ):
+        triton_fns = _get_v41_triton_fp4_qdq()
+        if triton_fns is not None:
+            return triton_fns[1](x)
     orig_dtype = x.dtype
     grouped = x.float().contiguous().unflatten(-1, (-1, 16))
     amax = grouped.abs().amax(dim=-1).clamp_min(_FP4_E4M3_AMAX_FLOOR)
@@ -1222,6 +1240,30 @@ def fp4_act_qdq_e4m3_scale(x: torch.Tensor) -> torch.Tensor:
     normalized = torch.clamp(grouped / scale.unsqueeze(-1), -_FP4_E2M1_MAX, _FP4_E2M1_MAX)
     y = _round_e2m1(normalized) * scale.unsqueeze(-1)
     return y.flatten(-2).to(orig_dtype)
+
+
+_V41_TRITON_FP4_QDQ: (
+    tuple[Callable[[torch.Tensor], torch.Tensor], Callable[[torch.Tensor], torch.Tensor]] | None | bool
+) = False
+
+
+def _get_v41_triton_fp4_qdq() -> (
+    tuple[Callable[[torch.Tensor], torch.Tensor], Callable[[torch.Tensor], torch.Tensor]] | None
+):
+    global _V41_TRITON_FP4_QDQ
+    if _V41_TRITON_FP4_QDQ is False:
+        import importlib.util
+
+        if importlib.util.find_spec("triton") is None:
+            _V41_TRITON_FP4_QDQ = None
+        else:
+            from xllm.python.kernels_npu.triton.fp4_qdq import (
+                fp4_act_qdq_e4m3_scale_triton,
+                fp4_act_qdq_e8m0_triton,
+            )
+
+            _V41_TRITON_FP4_QDQ = (fp4_act_qdq_e8m0_triton, fp4_act_qdq_e4m3_scale_triton)
+    return None if _V41_TRITON_FP4_QDQ is False else _V41_TRITON_FP4_QDQ
 
 
 def _log2_ceil(x: torch.Tensor) -> torch.Tensor:
