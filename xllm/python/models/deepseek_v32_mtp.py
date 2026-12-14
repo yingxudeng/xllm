@@ -27,9 +27,10 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 import torch.nn as nn
 
+from xllm.python import kernels
 from xllm.python.layers import ColumnParallelLinear, RMSNorm
 from xllm.python.model_executor.cp_utils import cp_merge_rows, cp_shard_rows
-from xllm.python.model_executor.forward_context import record_layer_event
+from xllm.python.model_executor.forward_context import in_acl_graph, record_layer_event
 from xllm.python.model_loader import W8A8WeightLoader
 from xllm.python.models.deepseek_v32 import (
     DeepseekV3Config,
@@ -122,7 +123,25 @@ class DeepseekV32MtpModel(DeepseekV3Model):
         if input_embedding is None:
             input_embedding = token_hidden
         hnorm_input = self.rot(input_embedding) if self.enable_rot else input_embedding
-        hidden = self.eh_proj(torch.cat((self.enorm(token_hidden), self.hnorm(hnorm_input)), dim=-1))
+        fused_eh_norm = getattr(kernels, "fused_eh_norm", None)
+        if (
+            fused_eh_norm is not None
+            and token_hidden.device.type == "npu"
+            and in_acl_graph()
+            and 0 < token_hidden.shape[0] <= 512
+            and token_hidden.shape == hnorm_input.shape
+            and token_hidden.dtype == hnorm_input.dtype
+        ):
+            eh_input = fused_eh_norm(
+                token_hidden,
+                hnorm_input,
+                self.enorm.weight,
+                self.hnorm.weight,
+                self.cfg.rms_norm_eps,
+            )
+        else:
+            eh_input = torch.cat((self.enorm(token_hidden), self.hnorm(hnorm_input)), dim=-1)
+        hidden = self.eh_proj(eh_input)
         hidden, rope, query_cos_sin = self._prepare_layer_inputs(hidden, positions, cp_context)
         residual: torch.Tensor | None = None
         topk = mtp_topk_indices
