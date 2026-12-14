@@ -675,3 +675,90 @@ def test_router_loading_preserves_fp32_weights_and_bias_after_model_cast(
     pointers = (module.gate.weight.data_ptr(), module.e_score_correction_bias.data_ptr())
     model._load_mlp(loader, prefix, 0)
     assert pointers == (module.gate.weight.data_ptr(), module.e_score_correction_bias.data_ptr())
+
+
+def test_w8a8_moe_overlaps_shared_expert_for_multi_token_and_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[str] = []
+
+    class _FakeStream:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def wait_stream(self, other: _FakeStream) -> None:
+            events.append(f"{self.name}.wait({other.name})")
+
+    class _StreamCtx:
+        def __init__(self, stream: _FakeStream) -> None:
+            self.stream = stream
+
+        def __enter__(self) -> None:
+            events.append(f"enter({self.stream.name})")
+
+        def __exit__(self, *_args: object) -> None:
+            events.append(f"exit({self.stream.name})")
+
+    cur_stream = _FakeStream("cur")
+    aux_stream = _FakeStream("aux")
+    fake_npu = SimpleNamespace(
+        current_stream=lambda _dev: cur_stream,
+        stream=lambda s: _StreamCtx(s),
+    )
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setattr(
+        torch.Tensor, "record_stream", lambda self, s: events.append(f"record({s.name})"), raising=False
+    )
+
+    cfg = _config(
+        tp_size=1,
+        ep_size=1,
+        dp_size=1,
+        cp_size=1,
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+    )
+    moe = glm5_next.Glm5NextMoE(cfg, torch.device("cpu"))
+    moe._shared_stream = aux_stream  # type: ignore[assignment]
+    moe.use_w8a8 = True
+    moe.experts_w13 = torch.empty(0)
+    moe.experts_w2 = torch.empty(0)
+    moe.experts_w13_scale = torch.empty(0)
+    moe.experts_w2_scale = torch.empty(0)
+
+    def _shared(x: torch.Tensor) -> torch.Tensor:
+        events.append("shared")
+        return torch.ones_like(x)
+
+    def _route(*_args: object, **_kwargs: object) -> tuple[torch.Tensor, torch.Tensor]:
+        events.append("route")
+        t = _args[0].shape[0]
+        return torch.ones(t, 2), torch.zeros(t, 2, dtype=torch.int32)
+
+    def _grouped(flat: torch.Tensor, *_args: object, **_kwargs: object) -> torch.Tensor:
+        events.append("routed")
+        return torch.full_like(flat, 2.0)
+
+    monkeypatch.setattr(moe.shared_experts, "forward", _shared)
+    monkeypatch.setattr(glm5_next.kernels, "moe_gate_routing", _route, raising=False)
+    monkeypatch.setattr(glm5_next.kernels, "grouped_moe_with_selected_experts", _grouped, raising=False)
+
+    # Multi-token eager overlaps shared before routed
+    events.clear()
+    monkeypatch.setattr(glm5_next, "in_acl_graph", lambda: False)
+    out_multi = moe._forward_w8a8(torch.randn(1, 4, cfg.hidden_size, dtype=cfg.dtype))
+    assert events.index("enter(aux)") < events.index("shared") < events.index("route") < events.index("routed")
+    assert events.index("routed") < events.index("cur.wait(aux)")
+    assert torch.allclose(out_multi.float(), torch.full_like(out_multi.float(), 2.0 * moe.routed_scaling + 1.0))
+
+    # Single-token eager stays sequential (avoids host stream-sync floor)
+    events.clear()
+    out_t1_eager = moe._forward_w8a8(torch.randn(1, 1, cfg.hidden_size, dtype=cfg.dtype))
+    assert "enter(aux)" not in events
+    assert events.index("routed") < events.index("shared")
+    assert torch.allclose(out_t1_eager.float(), torch.full_like(out_t1_eager.float(), 2.0 * moe.routed_scaling + 1.0))
+
+    # Single-token ACL graph overlaps shared before routed
+    events.clear()
+    monkeypatch.setattr(glm5_next, "in_acl_graph", lambda: True)
+    out_t1_graph = moe._forward_w8a8(torch.randn(1, 1, cfg.hidden_size, dtype=cfg.dtype))
+    assert events.index("enter(aux)") < events.index("shared") < events.index("route") < events.index("routed")
+    assert torch.allclose(out_t1_graph.float(), torch.full_like(out_t1_graph.float(), 2.0 * moe.routed_scaling + 1.0))

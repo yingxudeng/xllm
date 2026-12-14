@@ -1815,7 +1815,8 @@ class Glm5NextMoE(nn.Module):
             self._ep_dispatch_group_info = distributed.moe_ep_hccl_info(self.gate.weight.device)
             if self._ep_dispatch_group_info[1:] != (self.cfg.ep_rank, self.cfg.ep_size):
                 raise ValueError("GLM EPLv2 process group does not match the configured expert rank group")
-            if self.cfg.eplv2_shared_overlap and self.gate.weight.device.type in ("npu", "privateuseone"):
+        if self.use_w8a8 and self.gate.weight.device.type in ("npu", "privateuseone"):
+            if self.cfg.expert_parallel_degree != 2 or self.cfg.eplv2_shared_overlap:
                 self._shared_stream = shared_expert_stream(self.gate.weight.device)
 
     def _topk(self, hidden_states: torch.Tensor):
@@ -1886,6 +1887,21 @@ class Glm5NextMoE(nn.Module):
         )
         flat = moe_hidden.view(-1, self.hidden)
         flat, scatter_state = dp_gather_tokens(flat, self.cfg.dp_size, self.cfg.dp_rank)
+        # Launch shared experts onto the dedicated NPU auxiliary stream before
+        # routed gating/grouped-MoE so both branches execute concurrently.
+        # Single-token eager stays sequential to avoid host stream-sync floor.
+        overlap_shared = (
+            self.cfg.cp_rank == 0 and self._shared_stream is not None and (in_acl_graph() or flat.shape[0] > 1)
+        )
+        shared: torch.Tensor | None = None
+        if overlap_shared:
+            current = torch.npu.current_stream(flat.device)
+            auxiliary = self._shared_stream
+            assert auxiliary is not None
+            auxiliary.wait_stream(current)
+            moe_hidden.record_stream(auxiliary)
+            with torch.npu.stream(auxiliary):
+                shared = self.shared_experts(moe_hidden).view(-1, self.hidden).float()
         logits = self.gate(flat.float())
         topk_weights, topk_ids = kernels.moe_gate_routing(
             logits,
@@ -1922,7 +1938,12 @@ class Glm5NextMoE(nn.Module):
         # attention TP. Contribute one CP replica, including during decode
         # when cp_context is absent but the MoE group still spans CP ranks.
         if self.cfg.cp_rank == 0:
-            shared = self.shared_experts(moe_hidden).view(-1, self.hidden).float()
+            if overlap_shared:
+                assert shared is not None and self._shared_stream is not None
+                current.wait_stream(self._shared_stream)
+                shared.record_stream(current)
+            else:
+                shared = self.shared_experts(moe_hidden).view(-1, self.hidden).float()
             scatter_state.scatter(out).add_(shared)
         out = reduce_and_scatter(
             out,
