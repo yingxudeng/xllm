@@ -21,6 +21,12 @@ limitations under the License.
 #include <limits>
 #include <vector>
 
+#if defined(USE_NPU)
+#include <torch_npu/csrc/aten/CustomFunctions.h>
+
+#include "core/kernels/npu/npu_ops_api.h"
+#endif
+
 #include "core/framework/state_dict/state_dict.h"
 #include "lanczos_resample.h"
 #include "models/dit/schedulers/flowmatch_euler_discrete_scheduler.h"
@@ -156,6 +162,16 @@ inline torch::Tensor denormalize_latents(const torch::Tensor& latents,
 inline torch::Tensor rms_norm(const torch::Tensor& input,
                               const torch::Tensor& weight,
                               double eps) {
+#if defined(USE_NPU)
+  if (input.is_privateuseone() && weight.defined()) {
+    const torch::Tensor gamma =
+        (weight.device() == input.device() &&
+         weight.scalar_type() == input.scalar_type())
+            ? weight
+            : weight.to(input.device(), input.scalar_type());
+    return kernel::npu::rms_norm(input, gamma, eps, /*mode=*/"rmsnorm");
+  }
+#endif
   torch::Tensor x = input.to(torch::kFloat32);
   torch::Tensor variance = x.pow(2).mean(-1, true);
   torch::Tensor output = x * torch::rsqrt(variance + eps);
@@ -174,13 +190,42 @@ inline torch::Tensor apply_rotary(const torch::Tensor& hidden_states,
                                   const torch::Tensor& cos,
                                   const torch::Tensor& sin) {
   const int64_t rotary_dim = cos.size(-1);
-  torch::Tensor rotary = hidden_states.slice(-1, 0, rotary_dim);
-  torch::Tensor pass = hidden_states.slice(-1, rotary_dim);
-  std::vector<torch::Tensor> chunks = rotary.chunk(2, -1);
-  torch::Tensor rotated = torch::cat({-chunks[1], chunks[0]}, -1);
-  rotary = rotary * cos.to(hidden_states.scalar_type()) +
-           rotated * sin.to(hidden_states.scalar_type());
-  return torch::cat({rotary, pass}, -1).contiguous();
+  const bool full_rotary = rotary_dim == hidden_states.size(-1);
+  torch::Tensor rotary =
+      full_rotary ? hidden_states
+                  : hidden_states.slice(/*dim=*/-1, /*start=*/0, rotary_dim);
+  torch::Tensor rotary_cos = cos.scalar_type() == hidden_states.scalar_type()
+                                 ? cos
+                                 : cos.to(hidden_states.scalar_type());
+  torch::Tensor rotary_sin = sin.scalar_type() == hidden_states.scalar_type()
+                                 ? sin
+                                 : sin.to(hidden_states.scalar_type());
+#if defined(USE_NPU)
+  if (hidden_states.is_privateuseone()) {
+    while (rotary_cos.dim() < rotary.dim()) {
+      rotary_cos = rotary_cos.unsqueeze(0);
+    }
+    while (rotary_sin.dim() < rotary.dim()) {
+      rotary_sin = rotary_sin.unsqueeze(0);
+    }
+    rotary = at_npu::native::custom_ops::npu_rotary_mul(
+        rotary, rotary_cos, rotary_sin, /*rotary_mode=*/"half");
+    if (full_rotary) {
+      return rotary;
+    }
+    return torch::cat({rotary, hidden_states.slice(/*dim=*/-1, rotary_dim)},
+                      /*dim=*/-1);
+  }
+#endif
+  std::vector<torch::Tensor> chunks = rotary.chunk(/*chunks=*/2, /*dim=*/-1);
+  torch::Tensor rotated = torch::cat({-chunks[1], chunks[0]}, /*dim=*/-1);
+  rotary = rotary * rotary_cos + rotated * rotary_sin;
+  if (full_rotary) {
+    return rotary.contiguous();
+  }
+  return torch::cat({rotary, hidden_states.slice(/*dim=*/-1, rotary_dim)},
+                    /*dim=*/-1)
+      .contiguous();
 }
 
 // Slices the TP rank-local shard out of a fused SwiGLU projection weight.

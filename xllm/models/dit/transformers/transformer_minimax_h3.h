@@ -134,8 +134,18 @@ class H3SwiGLUFFNImpl final : public torch::nn::Module {
   torch::Tensor forward(const torch::Tensor& hidden_states) {
     torch::Tensor x =
         proj_in_->forward(hidden_states.reshape({-1, hidden_states.size(-1)}));
-    std::vector<torch::Tensor> chunks = x.chunk(2, -1);
+#if defined(USE_NPU)
+    torch::Tensor activation =
+        x.is_privateuseone()
+            ? kernel::npu::active(x, /*act_mode=*/"swiglu")
+            : [&]() {
+                std::vector<torch::Tensor> chunks = x.chunk(2, /*dim=*/-1);
+                return torch::silu(chunks[0]) * chunks[1];
+              }();
+#else
+    std::vector<torch::Tensor> chunks = x.chunk(2, /*dim=*/-1);
     torch::Tensor activation = torch::silu(chunks[0]) * chunks[1];
+#endif
     return proj_out_->forward(activation).view(hidden_states.sizes());
   }
 
@@ -634,13 +644,12 @@ class H3TransformerBlockImpl final : public torch::nn::Module {
     const torch::Tensor& gate_mlp = chunks[5];
 
     torch::Tensor norm_h = norm1_->forward(hidden_states);
-    norm_h = norm_h * (1.0 + scale_msa) + shift_msa;
-    torch::Tensor h =
-        hidden_states + gate_msa * attn_->forward(norm_h, cos, sin);
+    norm_h = torch::addcmul(shift_msa, norm_h, 1.0 + scale_msa);
+    torch::Tensor h = torch::addcmul(
+        hidden_states, attn_->forward(norm_h, cos, sin), gate_msa);
     norm_h = norm2_->forward(h);
-    norm_h = norm_h * (1.0 + scale_mlp) + shift_mlp;
-    h = h + gate_mlp * ff_->forward(norm_h);
-    return h;
+    norm_h = torch::addcmul(shift_mlp, norm_h, 1.0 + scale_mlp);
+    return torch::addcmul(h, ff_->forward(norm_h), gate_mlp);
   }
 
   void load_state_dict(const StateDict& state_dict) {

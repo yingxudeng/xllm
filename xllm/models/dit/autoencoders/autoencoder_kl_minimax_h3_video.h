@@ -38,6 +38,7 @@ limitations under the License.
 #include "models/dit/utils/util.h"
 #include "models/model_registry.h"
 #if defined(USE_NPU)
+#include "core/kernels/npu/npu_ops_api.h"
 #include "torch_npu/csrc/aten/CustomFunctions.h"
 #endif
 
@@ -497,18 +498,14 @@ class AttentionImpl final : public torch::nn::Module {
                 double norm_eps)
       : heads_(heads), head_dim_(head_dim), norm_eps_(norm_eps) {
     const int64_t inner_dim = heads_ * head_dim_;
-    to_q_ = register_module(
-        "to_q",
+    to_qkv_ = register_module(
+        "to_qkv",
         torch::nn::Linear(
-            torch::nn::LinearOptions(hidden_size, inner_dim).bias(true)));
-    to_k_ = register_module(
-        "to_k",
-        torch::nn::Linear(
-            torch::nn::LinearOptions(hidden_size, inner_dim).bias(true)));
-    to_v_ = register_module(
-        "to_v",
-        torch::nn::Linear(
-            torch::nn::LinearOptions(hidden_size, inner_dim).bias(true)));
+            torch::nn::LinearOptions(hidden_size, 3 * inner_dim).bias(true)));
+#if defined(USE_NPU)
+    qk_norm_weight_ =
+        register_buffer("qk_norm_weight", torch::ones({head_dim_}));
+#endif
     to_out_ = register_module(
         "to_out",
         torch::nn::Linear(
@@ -520,60 +517,73 @@ class AttentionImpl final : public torch::nn::Module {
                         const torch::Tensor& sin) {
     const int64_t batch_size = hidden_states.size(0);
     const int64_t sequence_length = hidden_states.size(1);
-    torch::Tensor query =
-        to_q_->forward(hidden_states)
-            .view({batch_size, sequence_length, heads_, head_dim_});
-    torch::Tensor key =
-        to_k_->forward(hidden_states)
-            .view({batch_size, sequence_length, heads_, head_dim_});
-    torch::Tensor value =
-        to_v_->forward(hidden_states)
-            .view({batch_size, sequence_length, heads_, head_dim_});
-    query = dit::rms_norm(query, torch::Tensor(), norm_eps_);
-    key = dit::rms_norm(key, torch::Tensor(), norm_eps_);
+    const std::vector<torch::Tensor> qkv =
+        to_qkv_->forward(hidden_states)
+            .view({batch_size, sequence_length, 3, heads_, head_dim_})
+            .unbind(/*dim=*/2);
+#if defined(USE_NPU)
+    torch::Tensor query = dit::rms_norm(qkv[0], qk_norm_weight_, norm_eps_);
+    torch::Tensor key = dit::rms_norm(qkv[1], qk_norm_weight_, norm_eps_);
+#else
+    torch::Tensor query = dit::rms_norm(qkv[0], torch::Tensor(), norm_eps_);
+    torch::Tensor key = dit::rms_norm(qkv[1], torch::Tensor(), norm_eps_);
+#endif
+    const torch::Tensor& value = qkv[2];
     query = dit::apply_rotary(query, cos, sin);
     key = dit::apply_rotary(key, cos, sin);
+#if defined(USE_NPU)
+    if (hidden_states.is_privateuseone()) {
+      const auto results = at_npu::native::custom_ops::npu_fusion_attention(
+          query,
+          key,
+          value.contiguous(),
+          heads_,
+          /*input_layout=*/"BSND",
+          /*pse=*/torch::nullopt,
+          /*padding_mask=*/torch::nullopt,
+          /*atten_mask=*/torch::nullopt,
+          /*scale=*/std::pow(head_dim_, -0.5),
+          /*keep_prob=*/1.0,
+          /*pre_tockens=*/sequence_length,
+          /*next_tockens=*/sequence_length);
+      return to_out_->forward(std::get<0>(results).reshape(
+          {batch_size, sequence_length, heads_ * head_dim_}));
+    }
+#endif
     query = query.permute({0, 2, 1, 3}).contiguous();
     key = key.permute({0, 2, 1, 3}).contiguous();
-    value = value.permute({0, 2, 1, 3}).contiguous();
-#if defined(USE_NPU)
-    const auto results = at_npu::native::custom_ops::npu_fusion_attention(
+    torch::Tensor output = torch::scaled_dot_product_attention(
         query,
         key,
-        value,
-        heads_,
-        "BNSD",
-        torch::nullopt,
-        torch::nullopt,
-        torch::nullopt,
-        std::pow(head_dim_, -0.5),
-        1.0,
-        65535,
-        65535);
-    torch::Tensor output = std::get<0>(results);
-#else
-    torch::Tensor output = torch::scaled_dot_product_attention(
-        query, key, value, std::nullopt, 0.0, false);
-#endif
+        value.permute({0, 2, 1, 3}).contiguous(),
+        std::nullopt,
+        0.0,
+        false);
     output = output.permute({0, 2, 1, 3}).contiguous();
-    output = output.view({batch_size, sequence_length, heads_ * head_dim_});
-    output = to_out_->forward(output);
-    return output;
+    return to_out_->forward(
+        output.reshape({batch_size, sequence_length, heads_ * head_dim_}));
   }
 
   void load_state_dict(const StateDict& state_dict) {
-    weight::load_weight(
-        state_dict, "to_q.weight", to_q_->weight, is_to_q_weight_loaded_);
-    weight::load_weight(
-        state_dict, "to_q.bias", to_q_->bias, is_to_q_bias_loaded_);
-    weight::load_weight(
-        state_dict, "to_k.weight", to_k_->weight, is_to_k_weight_loaded_);
-    weight::load_weight(
-        state_dict, "to_k.bias", to_k_->bias, is_to_k_bias_loaded_);
-    weight::load_weight(
-        state_dict, "to_v.weight", to_v_->weight, is_to_v_weight_loaded_);
-    weight::load_weight(
-        state_dict, "to_v.bias", to_v_->bias, is_to_v_bias_loaded_);
+    const int64_t inner_dim = heads_ * head_dim_;
+    const auto load_projection = [&](const std::string& name,
+                                     int64_t offset,
+                                     bool& weight_loaded,
+                                     bool& bias_loaded) {
+      torch::Tensor weight_slice =
+          to_qkv_->weight.narrow(/*dim=*/0, offset, inner_dim);
+      torch::Tensor bias_slice =
+          to_qkv_->bias.narrow(/*dim=*/0, offset, inner_dim);
+      weight::load_weight(
+          state_dict, name + ".weight", weight_slice, weight_loaded);
+      weight::load_weight(state_dict, name + ".bias", bias_slice, bias_loaded);
+    };
+    load_projection(
+        "to_q", /*offset=*/0, is_to_q_weight_loaded_, is_to_q_bias_loaded_);
+    load_projection(
+        "to_k", inner_dim, is_to_k_weight_loaded_, is_to_k_bias_loaded_);
+    load_projection(
+        "to_v", 2 * inner_dim, is_to_v_weight_loaded_, is_to_v_bias_loaded_);
     weight::load_weight(state_dict,
                         "to_out.0.weight",
                         to_out_->weight,
@@ -605,9 +615,10 @@ class AttentionImpl final : public torch::nn::Module {
   int64_t heads_;
   int64_t head_dim_;
   double norm_eps_;
-  torch::nn::Linear to_q_{nullptr};
-  torch::nn::Linear to_k_{nullptr};
-  torch::nn::Linear to_v_{nullptr};
+  torch::nn::Linear to_qkv_{nullptr};
+#if defined(USE_NPU)
+  torch::Tensor qk_norm_weight_;
+#endif
   torch::nn::Linear to_out_{nullptr};
   bool is_to_q_weight_loaded_ = false;
   bool is_to_q_bias_loaded_ = false;
@@ -635,18 +646,39 @@ class FeedForwardImpl final : public torch::nn::Module {
 
   torch::Tensor forward(const torch::Tensor& hidden_states) {
     torch::Tensor fused = proj_in_->forward(hidden_states);
-    std::vector<torch::Tensor> chunks = fused.chunk(2, -1);
-    torch::Tensor activated = chunks[0] * torch::silu(chunks[1]);
+#if defined(USE_NPU)
+    torch::Tensor activated =
+        fused.is_privateuseone()
+            ? kernel::npu::active(fused, /*act_mode=*/"swiglu")
+            : [&]() {
+                std::vector<torch::Tensor> chunks = fused.chunk(2, /*dim=*/-1);
+                return torch::silu(chunks[0]) * chunks[1];
+              }();
+#else
+    std::vector<torch::Tensor> chunks = fused.chunk(2, /*dim=*/-1);
+    torch::Tensor activated = torch::silu(chunks[0]) * chunks[1];
+#endif
     return proj_out_->forward(activated);
   }
 
   void load_state_dict(const StateDict& state_dict) {
-    weight::load_weight(state_dict,
-                        "net.0.proj.weight",
-                        proj_in_->weight,
-                        is_proj_in_weight_loaded_);
+    // Reorder checkpoint [up, gate] to [gate, up] so NPU SwiGLU and fallback
+    // share the same projected-channel order.
+    const StateDict proj_in_state = state_dict.get_dict_with_prefix(
+        "net.0.proj.",
+        [](const std::string& name,
+           const torch::Tensor& tensor) -> torch::Tensor {
+          if (name != "weight" && name != "bias") {
+            return tensor;
+          }
+          const std::vector<torch::Tensor> chunks =
+              tensor.chunk(/*chunks=*/2, /*dim=*/0);
+          return torch::cat({chunks[1], chunks[0]}, /*dim=*/0);
+        });
     weight::load_weight(
-        state_dict, "net.0.proj.bias", proj_in_->bias, is_proj_in_bias_loaded_);
+        proj_in_state, "weight", proj_in_->weight, is_proj_in_weight_loaded_);
+    weight::load_weight(
+        proj_in_state, "bias", proj_in_->bias, is_proj_in_bias_loaded_);
     weight::load_weight(state_dict,
                         "net.2.weight",
                         proj_out_->weight,
