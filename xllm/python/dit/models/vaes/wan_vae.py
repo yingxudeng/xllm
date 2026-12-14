@@ -142,6 +142,19 @@ class _WanRMSNorm(WanRMS_norm):
             norm = full.norm(2, dim=1, keepdim=True)[..., rows, :].clamp_min_(1e-12)
             normalized = x / norm
         else:
+            if self.channel_first and x.device.type == "npu":
+                from xllm.python.kernels_npu.triton.wan_vae_rmsnorm import (
+                    triton_wan_vae_rmsnorm_channel_first,
+                )
+
+                fused = triton_wan_vae_rmsnorm_channel_first(
+                    x,
+                    float(self.scale),
+                    self.gamma,
+                    self.bias if isinstance(self.bias, torch.Tensor) else None,
+                )
+                if fused is not None:
+                    return fused
             normalized = F.normalize(x, dim=1 if self.channel_first else -1)
         output = normalized.mul_(self.scale).mul_(self.gamma)
         return output + self.bias if isinstance(self.bias, torch.Tensor) else output
