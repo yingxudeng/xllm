@@ -529,6 +529,15 @@ def _swiglu_clamped(
     w2: nn.Module,
     limit: float,
 ) -> torch.Tensor:
+    if (
+        gate_proj.device.type == "npu"
+        and gate_proj.numel() > 0
+        and gate_proj.shape == up_proj.shape
+        and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        triton_fn = _get_v41_triton_clamped_swiglu()
+        if triton_fn is not None:
+            return w2(triton_fn(gate_proj, up_proj, limit, x.dtype))
     gate = gate_proj.float()
     up = up_proj.float()
     if 0.0 < limit < 1_000_000.0:
@@ -536,6 +545,23 @@ def _swiglu_clamped(
         gate = torch.clamp(gate, max=limit)
     hidden = F.silu(gate) * up
     return w2(hidden.to(x.dtype))
+
+
+_V41_TRITON_CLAMPED_SWIGLU: Callable[..., torch.Tensor] | None | bool = False
+
+
+def _get_v41_triton_clamped_swiglu() -> Callable[..., torch.Tensor] | None:
+    global _V41_TRITON_CLAMPED_SWIGLU
+    if _V41_TRITON_CLAMPED_SWIGLU is False:
+        import importlib.util
+
+        if importlib.util.find_spec("triton") is None:
+            _V41_TRITON_CLAMPED_SWIGLU = None
+        else:
+            from xllm.python.kernels_npu.triton.clamped_swiglu import clamped_swiglu_triton
+
+            _V41_TRITON_CLAMPED_SWIGLU = clamped_swiglu_triton
+    return None if _V41_TRITON_CLAMPED_SWIGLU is False else _V41_TRITON_CLAMPED_SWIGLU
 
 
 class DeepseekV41MoE(nn.Module):
