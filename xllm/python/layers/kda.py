@@ -22,6 +22,26 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+_TRITON_KDA_FORGET_GATE = None
+_TRITON_KDA_FORGET_GATE_CHECKED = False
+
+
+def _get_triton_kda_forget_gate():
+    global _TRITON_KDA_FORGET_GATE, _TRITON_KDA_FORGET_GATE_CHECKED
+    if not _TRITON_KDA_FORGET_GATE_CHECKED:
+        try:
+            from xllm.python.kernels_npu.triton.kda_forget_gate import (
+                supports_triton_kda_forget_gate,
+                triton_kda_forget_gate,
+            )
+            from xllm.python.model_executor.forward_context import in_acl_graph
+
+            _TRITON_KDA_FORGET_GATE = (supports_triton_kda_forget_gate, triton_kda_forget_gate, in_acl_graph)
+        except Exception:
+            _TRITON_KDA_FORGET_GATE = None
+        _TRITON_KDA_FORGET_GATE_CHECKED = True
+    return _TRITON_KDA_FORGET_GATE
+
 
 class KdaForgetGate(nn.Module):
     """KDA forget gate consuming the merged projection latent."""
@@ -52,6 +72,18 @@ class KdaForgetGate(nn.Module):
 
     def gate_from_raw(self, raw: torch.Tensor) -> torch.Tensor:
         """Apply bounded sigmoid decay, or unbounded softplus when no bound is set."""
+        if raw.device.type == "npu":
+            triton_ops = _get_triton_kda_forget_gate()
+            if triton_ops is not None:
+                supports_fn, kernel_fn, in_graph_fn = triton_ops
+                if supports_fn(
+                    raw,
+                    self.dt_bias,
+                    self.A_log,
+                    self.safe_gate_lower_bound,
+                    in_graph=in_graph_fn(),
+                ):
+                    return kernel_fn(raw, self.dt_bias, self.A_log, self.safe_gate_lower_bound)
         g = raw.float() + self.dt_bias.view(1, 1, self.num_heads, self.head_dim)
         decay_rate = torch.exp(self.A_log.view(1, 1, self.num_heads, 1))
         if self.safe_gate_lower_bound is not None:
