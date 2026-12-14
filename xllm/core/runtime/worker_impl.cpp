@@ -930,10 +930,11 @@ void WorkerImpl::prepare_work_before_execute(const ForwardInput& input,
       !processed_input.json_object_state_snapshots.empty()) {
     restore_json_object_states(processed_input);
   }
-  move_tensor_to_device_if_needed(processed_input.token_ids, device_);
-  move_tensor_to_device_if_needed(processed_input.positions, device_);
+  auto& retained = processed_input.runtime.retained_device_tensors;
+  move_tensor_to_device_if_needed(processed_input.token_ids, device_, retained);
+  move_tensor_to_device_if_needed(processed_input.positions, device_, retained);
   move_tensor_to_device_if_needed(
-      processed_input.sampling_params.logits_indices(), device_);
+      processed_input.sampling_params.logits_indices(), device_, retained);
 
   auto& params = processed_input.input_params;
   params.meta.num_speculative_tokens = options_.num_speculative_tokens();

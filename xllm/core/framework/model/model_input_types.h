@@ -60,7 +60,8 @@ void materialize_linear_state_indices(Embedding& embedding,
   }
   if (!embedding.linear_state_indices.defined()) {
     embedding.linear_state_indices =
-        make_cpu_tensor(embedding.linear_state_ids).to(device);
+        device.is_cpu() ? make_cpu_tensor(embedding.linear_state_ids)
+                        : async_h2d_tensor(embedding.linear_state_ids, device);
   }
   if (!embedding.linear_state_read_indices.defined()) {
     const auto& read_ids = embedding.linear_state_read_ids.empty()
@@ -70,7 +71,8 @@ void materialize_linear_state_indices(Embedding& embedding,
     embedding.linear_state_read_indices =
         read_ids == embedding.linear_state_ids
             ? embedding.linear_state_indices
-            : make_cpu_tensor(read_ids).to(device);
+            : (device.is_cpu() ? make_cpu_tensor(read_ids)
+                               : async_h2d_tensor(read_ids, device));
   }
 }
 

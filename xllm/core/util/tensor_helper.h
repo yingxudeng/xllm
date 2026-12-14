@@ -153,6 +153,88 @@ inline void move_tensor_to_device_if_needed(torch::Tensor& tensor,
   }
 }
 
+// Stages pageable CPU tensors into pinned host memory and keeps the pinned
+// buffer alive in retained_tensors so the caller can issue a non-blocking H2D
+// copy on its active stream without stalling the host thread.
+inline void move_tensor_to_device_if_needed(
+    torch::Tensor& tensor,
+    const torch::Device& device,
+    std::vector<torch::Tensor>& retained_tensors) {
+  if (!tensor.defined() || tensor.device() == device) {
+    return;
+  }
+  if (tensor.device().is_cpu() && !device.is_cpu()) {
+    torch::Tensor pinned;
+    if (tensor.is_pinned() && tensor.is_contiguous()) {
+      pinned = tensor;
+    } else {
+      pinned = torch::empty(tensor.sizes(),
+                            detail::pinned_cpu_options(tensor.scalar_type()));
+      pinned.copy_(tensor);
+    }
+    retained_tensors.emplace_back(pinned);
+    tensor = pinned.to(device, /*non_blocking=*/true);
+    return;
+  }
+  tensor = tensor.contiguous().to(device, /*non_blocking=*/true).contiguous();
+}
+
+// Stacks tensors onto device while collapsing per-item CPU->device transfers
+// into a single pinned async H2D copy when all inputs live on CPU.
+inline torch::Tensor stack_tensors_to_device(
+    const std::vector<torch::Tensor>& tensors,
+    const torch::Device& device,
+    std::vector<torch::Tensor>& retained_tensors) {
+  if (tensors.empty()) {
+    return torch::Tensor();
+  }
+  bool all_on_target = true;
+  bool all_on_cpu = true;
+  bool same_meta = true;
+  const auto first_dtype = tensors.front().scalar_type();
+  const auto first_sizes = tensors.front().sizes();
+  for (const torch::Tensor& t : tensors) {
+    if (t.device() != device) {
+      all_on_target = false;
+    }
+    if (!t.device().is_cpu()) {
+      all_on_cpu = false;
+    }
+    if (t.scalar_type() != first_dtype || t.sizes() != first_sizes) {
+      same_meta = false;
+    }
+  }
+  if (all_on_target) {
+    return torch::stack(tensors);
+  }
+  if (all_on_cpu && !device.is_cpu()) {
+    torch::Tensor pinned;
+    if (same_meta) {
+      std::vector<int64_t> stacked_shape;
+      stacked_shape.reserve(first_sizes.size() + 1);
+      stacked_shape.push_back(static_cast<int64_t>(tensors.size()));
+      stacked_shape.insert(
+          stacked_shape.end(), first_sizes.begin(), first_sizes.end());
+      pinned =
+          torch::empty(stacked_shape, detail::pinned_cpu_options(first_dtype));
+      torch::stack_out(pinned, tensors);
+    } else {
+      torch::Tensor cpu_stacked = torch::stack(tensors).contiguous();
+      pinned = cpu_stacked.is_pinned() ? cpu_stacked : cpu_stacked.pin_memory();
+    }
+    retained_tensors.emplace_back(pinned);
+    return pinned.to(device, /*non_blocking=*/true);
+  }
+  std::vector<torch::Tensor> moved;
+  moved.reserve(tensors.size());
+  for (const torch::Tensor& t : tensors) {
+    torch::Tensor item = t;
+    move_tensor_to_device_if_needed(item, device, retained_tensors);
+    moved.emplace_back(std::move(item));
+  }
+  return torch::stack(moved);
+}
+
 inline torch::Tensor safe_to(const torch::Tensor& t,
                              const torch::TensorOptions& options,
                              bool non_blocking = false) {

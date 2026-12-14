@@ -1564,8 +1564,18 @@ ForwardInput MTPWorkerImpl::prepare_decode_inputs(
     input_params.num_accepted_tokens_host.assign(
         accepted_prefix_lengths.begin(), accepted_prefix_lengths.end());
     if (!graph_block_table_capacity) {
-      input_params.num_accepted_tokens = torch::tensor(
-          accepted_prefix_lengths, target_decode_input.token_ids.options());
+      const auto token_options = target_decode_input.token_ids.options();
+      if (token_options.device().is_cpu()) {
+        input_params.num_accepted_tokens =
+            make_cpu_tensor(accepted_prefix_lengths).to(token_options.dtype());
+      } else {
+        torch::Tensor pinned = make_pinned_cpu_tensor(accepted_prefix_lengths);
+        target_decode_input.runtime.retained_device_tensors.emplace_back(
+            pinned);
+        input_params.num_accepted_tokens =
+            pinned.to(token_options.device(), /*non_blocking=*/true)
+                .to(token_options.dtype());
+      }
     }
   }
 
@@ -1732,7 +1742,7 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
     const int32_t pad_slot_id = Platform::is_mlu() ? kPadSlotId : 0;
     DecodeBuildBuffers buffers;
     std::vector<torch::Tensor> embeddings;
-    std::vector<int32_t> source_sequences;
+    std::vector<int64_t> source_sequences;
     std::vector<int32_t> valid_rows;
     auto& rotary = buffers.out_mrope_positions_;
     const int32_t num_tokens = batch_ctx.num_requests * uniform_width;
@@ -1805,12 +1815,8 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
       input_params.num_accepted_tokens_host.clear();
     }
     input_params.attn_metadata.reset();
-    for (auto& embedding : embeddings) {
-      if (embedding.device() != device_) {
-        embedding = embedding.to(device_);
-      }
-    }
-    input_params.embedding.input_embedding = torch::stack(embeddings);
+    input_params.embedding.input_embedding = stack_tensors_to_device(
+        embeddings, device_, extend_input.runtime.retained_device_tensors);
 
     auto& token_counts = input_params.parallel.dp_global_token_nums;
     if (dp_enabled) {
@@ -1819,12 +1825,21 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
       token_counts.front() = num_tokens;
     }
     if (remap_token_mask) {
-      auto source_rows =
-          torch::tensor(source_sequences, torch::dtype(torch::kLong))
-              .to(mask.device());
-      auto valid_rows_tensor =
-          torch::tensor(valid_rows, torch::dtype(torch::kInt))
-              .to(mask.options());
+      torch::Tensor source_rows;
+      torch::Tensor valid_rows_tensor;
+      if (mask.device().is_cpu()) {
+        source_rows = make_cpu_tensor(source_sequences);
+        valid_rows_tensor = make_cpu_tensor(valid_rows).to(mask.dtype());
+      } else {
+        torch::Tensor pinned_rows = make_pinned_cpu_tensor(source_sequences);
+        torch::Tensor pinned_valid = make_pinned_cpu_tensor(valid_rows);
+        extend_input.runtime.retained_device_tensors.emplace_back(pinned_rows);
+        extend_input.runtime.retained_device_tensors.emplace_back(pinned_valid);
+        source_rows = pinned_rows.to(mask.device(), /*non_blocking=*/true);
+        valid_rows_tensor =
+            pinned_valid.to(mask.device(), /*non_blocking=*/true)
+                .to(mask.dtype());
+      }
       mask =
           mask.reshape({-1}).index_select(0, source_rows) * valid_rows_tensor;
     }
@@ -1882,8 +1897,7 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
         return;
       }
       if (embedding.defined()) {
-        expanded_embeddings.emplace_back(
-            embedding.device() == device_ ? embedding : embedding.to(device_));
+        expanded_embeddings.emplace_back(embedding);
       } else {
         expanded_embeddings.emplace_back(embedding_placeholder_);
       }
@@ -1914,7 +1928,10 @@ ForwardInput MTPWorkerImpl::prepare_draft_extend_inputs(
   build_decode_input(extend_input, buf);
 
   if (!use_placeholder) {
-    input_params.embedding.input_embedding = torch::stack(expanded_embeddings);
+    input_params.embedding.input_embedding =
+        stack_tensors_to_device(expanded_embeddings,
+                                device_,
+                                extend_input.runtime.retained_device_tensors);
     check_draft_input_embedding(input_params.embedding.input_embedding,
                                 /*phase=*/"decode extend");
   }

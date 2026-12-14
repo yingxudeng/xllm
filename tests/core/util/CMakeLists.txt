@@ -42,6 +42,7 @@ cc_test(
     tensor_proto_test
   CPU_ONLY
   SRCS
+    tensor_helper_test.cpp
     tensor_proto_test.cpp
   DEPS
     :util
