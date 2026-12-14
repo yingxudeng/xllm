@@ -186,16 +186,30 @@ class KdaLinearAttentionMixin:
             if conv_read_idx is None or ssm_read_idx is None:
                 conv_read_idx = state_read_idx
                 ssm_read_idx = state_read_idx * ssm_checkpoint_stride
-            conv_i = conv_cache_base.index_select(0, conv_read_idx)
-            ssm_i = ssm_cache.index_select(0, ssm_read_idx)
             his = metadata.has_initial_state
+            fused_states = None
             if his is not None and len(his) == num_seqs:
                 if not isinstance(his, torch.Tensor):
-                    his = torch.tensor(his, dtype=torch.int64, device=conv_i.device)
-                cold = ~his.to(torch.bool)
-                conv_i.masked_fill_(cold.view(num_seqs, 1, 1), 0)
-                ssm_i.masked_fill_(cold.view(num_seqs, 1, 1, 1), 0)
-            conv_state, ssm_state = conv_i, ssm_i.contiguous()
+                    his = torch.tensor(his, dtype=torch.int64, device=conv_cache_base.device)
+                if conv_cache_base.device.type == "npu":
+                    try:
+                        from xllm.python.kernels_npu.triton.kda_state_gather import triton_kda_masked_state_gather
+                    except ImportError:
+                        triton_kda_masked_state_gather = None
+                    if triton_kda_masked_state_gather is not None:
+                        fused_states = triton_kda_masked_state_gather(
+                            conv_cache_base, conv_read_idx, ssm_cache, ssm_read_idx, his
+                        )
+            if fused_states is not None:
+                conv_state, ssm_state = fused_states
+            else:
+                conv_i = conv_cache_base.index_select(0, conv_read_idx)
+                ssm_i = ssm_cache.index_select(0, ssm_read_idx)
+                if his is not None and len(his) == num_seqs:
+                    cold = ~his.to(torch.bool)
+                    conv_i.masked_fill_(cold.view(num_seqs, 1, 1), 0)
+                    ssm_i.masked_fill_(cold.view(num_seqs, 1, 1, 1), 0)
+                conv_state, ssm_state = conv_i, ssm_i.contiguous()
         scale = 1.0 / (head_dim**0.5)
         # Route on metadata, not seq_len: speculative decode can carry multiple
         # tokens per sequence (seq_len > 1) but is still a decode step; the
