@@ -289,6 +289,49 @@ class SamMLPBlock(nn.Module):
         return self.lin2(self.act(self.lin1(x)))
 
 
+_ADD_LN_EAGER_MIN_ROWS = 1024
+
+
+def _in_npu_graph_capture() -> bool:
+    npu_mod = getattr(torch, "npu", None)
+    if npu_mod is None or not hasattr(npu_mod, "is_current_stream_capturing"):
+        return False
+    return bool(npu_mod.is_current_stream_capturing())
+
+
+def _fused_add_layer_norm(
+    residual: torch.Tensor,
+    branch: torch.Tensor,
+    norm: nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if (
+        isinstance(norm, nn.LayerNorm)
+        and residual.device.type == "npu"
+        and branch.device == residual.device
+        and residual.dtype == branch.dtype
+        and norm.weight is not None
+        and norm.bias is not None
+        and norm.weight.dtype == residual.dtype
+        and len(norm.normalized_shape) == 1
+        and residual.shape[-1] == norm.normalized_shape[0]
+        and hasattr(torch.ops, "npu")
+        and hasattr(torch.ops.npu, "npu_add_layer_norm")
+    ):
+        rows = residual.numel() // residual.shape[-1] if residual.shape[-1] > 0 else 0
+        if rows > 0 and (_in_npu_graph_capture() or rows >= _ADD_LN_EAGER_MIN_ROWS):
+            normed, _, _, summed = torch.ops.npu.npu_add_layer_norm(
+                residual,
+                branch,
+                norm.weight,
+                norm.bias,
+                norm.eps,
+                True,
+            )
+            return summed, normed
+    summed = residual + branch
+    return summed, norm(summed)
+
+
 class SamBlock(nn.Module):
     """SAM transformer block with optional window attention."""
 
@@ -322,8 +365,8 @@ class SamBlock(nn.Module):
         x = self.attn(x)
         if self.window_size > 0:
             x = _window_unpartition(x, self.window_size, pad_hw, (h, w))
-        x = shortcut + x
-        return x + self.mlp(self.norm2(x))
+        x, normed = _fused_add_layer_norm(shortcut, x, self.norm2)
+        return x + self.mlp(normed)
 
 
 class LayerNorm2d(nn.Module):
@@ -351,6 +394,24 @@ class PatchEmbed(nn.Module):
         self.proj = nn.Conv2d(3, embed_dim, kernel_size=patch_size, stride=patch_size)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.device.type == "npu" and x.ndim == 4:
+            kh, kw = self.proj.kernel_size
+            sh, sw = self.proj.stride
+            if (
+                kh == sh
+                and kw == sw
+                and self.proj.padding == (0, 0)
+                and self.proj.dilation == (1, 1)
+                and self.proj.groups == 1
+                and x.shape[2] % kh == 0
+                and x.shape[3] % kw == 0
+            ):
+                bsz, chans, height, width = x.shape
+                gh, gw = height // kh, width // kw
+                patches = (
+                    x.view(bsz, chans, gh, kh, gw, kw).permute(0, 2, 4, 1, 3, 5).reshape(bsz, gh, gw, chans * kh * kw)
+                )
+                return F.linear(patches, self.proj.weight.reshape(self.proj.out_channels, -1), self.proj.bias)
         return self.proj(x).permute(0, 2, 3, 1)  # (B, h, w, C)
 
 
@@ -515,8 +576,9 @@ class ClipBlock(nn.Module):
         self.mlp = ClipFeedForward(hidden_size, ffn_hidden)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = x + self.self_attn(self.layer_norm1(x))
-        return h + self.mlp(self.layer_norm2(h))
+        attn_out = self.self_attn(self.layer_norm1(x))
+        h, normed = _fused_add_layer_norm(x, attn_out, self.layer_norm2)
+        return h + self.mlp(normed)
 
 
 class ClipTransformer(nn.Module):
