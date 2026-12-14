@@ -101,7 +101,29 @@ class Qwen3_5SparseMoEBlockBase(nn.Module, ABC):
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         routed = self.experts(hidden)
         shared = self.shared_expert(hidden)
-        output = routed + shared * torch.sigmoid(self.shared_expert_gate(hidden))
+        gate_logit = self.shared_expert_gate(hidden)
+        if routed.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.gated_shared_add import (
+                    supports_triton_gated_shared_add,
+                    triton_gated_shared_add,
+                )
+                from xllm.python.model_executor.forward_context import in_acl_graph
+            except Exception:
+                supports_triton_gated_shared_add = None
+                triton_gated_shared_add = None
+                in_acl_graph = None
+            if (
+                supports_triton_gated_shared_add is not None
+                and triton_gated_shared_add is not None
+                and in_acl_graph is not None
+                and supports_triton_gated_shared_add(routed, shared, gate_logit, in_graph=in_acl_graph())
+            ):
+                output = triton_gated_shared_add(routed, shared, gate_logit)
+            else:
+                output = routed + shared * torch.sigmoid(gate_logit)
+        else:
+            output = routed + shared * torch.sigmoid(gate_logit)
         if self.fuse_reductions:
             distributed.tp_all_reduce(output)
         return output
