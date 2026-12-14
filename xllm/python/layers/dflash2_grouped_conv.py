@@ -19,6 +19,25 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+_TRITON_DFLASH2_CONV = None
+_TRITON_DFLASH2_CONV_CHECKED = False
+
+
+def _get_triton_dflash2_conv():
+    global _TRITON_DFLASH2_CONV, _TRITON_DFLASH2_CONV_CHECKED
+    if not _TRITON_DFLASH2_CONV_CHECKED:
+        try:
+            from xllm.python.kernels_npu.triton.dflash2_conv import (
+                supports_triton_dflash2_conv,
+                triton_dflash2_grouped_conv,
+            )
+
+            _TRITON_DFLASH2_CONV = (supports_triton_dflash2_conv, triton_dflash2_grouped_conv)
+        except Exception:
+            _TRITON_DFLASH2_CONV = None
+        _TRITON_DFLASH2_CONV_CHECKED = True
+    return _TRITON_DFLASH2_CONV
+
 
 class DFlash2GroupedConv(nn.Module):
     def __init__(
@@ -78,6 +97,20 @@ class DFlash2GroupedConv(nn.Module):
             raise ValueError("DFlash2 convolution coefficient shape mismatch")
         if num_tokens % self.num_decode_tokens_per_req:
             raise ValueError("DFlash2 convolution rows must contain complete sequence blocks")
+
+        if hidden_states.device.type == "npu":
+            triton_ops = _get_triton_dflash2_conv()
+            if triton_ops is not None:
+                supports_fn, kernel_fn = triton_ops
+                base_side = self.base_kernel[side]
+                if supports_fn(hidden_states, delta, base_side, self.group_size):
+                    return kernel_fn(
+                        hidden_states,
+                        delta,
+                        base_side,
+                        self.num_decode_tokens_per_req,
+                        self.group_size,
+                    )
 
         blocks = hidden_states.view(num_tokens, self.num_groups, self.group_size)
         coefficients = self.base_kernel[side].view(1, self.taps, self.num_groups, self.group_size) + delta.unsqueeze(-1)
