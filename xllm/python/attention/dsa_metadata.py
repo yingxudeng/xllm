@@ -386,12 +386,21 @@ class DsaMetadataBuilder:
         graph_block_table_capacity_cols: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         rows, cols = raw_bt.shape
+        raw_bt_host: list[list[int]] | None = None
         slots: list[int] = []
         for seq, (ctx_len, q_len) in enumerate(zip(ctx_lens, q_lens, strict=False)):
             prev_ctx_len = ctx_len - max(0, min(q_len, ctx_len))
-            for index in range(prev_ctx_len // ratio, ctx_len // ratio):
+            start_idx = prev_ctx_len // ratio
+            end_idx = ctx_len // ratio
+            if start_idx >= end_idx:
+                continue
+            if raw_bt_host is None and rows > 0 and cols > 0:
+                # Copy the small block table to host once instead of syncing per token via .item().
+                raw_bt_host = raw_bt.cpu().tolist()
+            bt_row = raw_bt_host[seq] if raw_bt_host is not None and seq < rows else None
+            for index in range(start_idx, end_idx):
                 block, offset = divmod(index, block_size)
-                block_id = int(raw_bt[seq, block].item()) if seq < rows and block < cols else -1
+                block_id = int(bt_row[block]) if bt_row is not None and block < cols else -1
                 slots.append(block_id * block_size + offset if block_id >= 0 else -1)
         slots.extend([-1] * (graph_slot_capacity - len(slots)))
         out_slots = torch.tensor(slots, dtype=torch.int32, device=raw_bt.device)
@@ -439,16 +448,21 @@ class DsaMetadataBuilder:
         ):
             slots_list[:query_total_tokens] = [int(slot) for slot in new_cache_slots]
         else:
+            raw_bt_host: list[list[int]] | None = None
             write_idx = 0
             for seq in range(batch_size):
                 ctx_len = int(ctx_lens[seq])
                 q_len = max(0, int(q_lens[seq]))
                 valid_q_len = min(q_len, max(0, ctx_len))
-                if semantic_cols and seq < input_batch_size:
+                if valid_q_len > 0 and semantic_cols and seq < input_batch_size:
+                    if raw_bt_host is None:
+                        # Copy the small block table to host once instead of syncing per token via .item().
+                        raw_bt_host = raw_bt.cpu().tolist()
+                    bt_row = raw_bt_host[seq]
                     q_start = ctx_len - valid_q_len
                     for i in range(valid_q_len):
                         block, offset = divmod(q_start + i, block_size)
-                        block_id = int(raw_bt[seq, block % semantic_cols].item())
+                        block_id = int(bt_row[block % semantic_cols])
                         if block_id >= 0:
                             slots_list[write_idx + i] = block_id * block_size + offset
                 write_idx += q_len if self.preserve_query_padding else valid_q_len
