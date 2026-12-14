@@ -433,9 +433,78 @@ class VisionPatchMerger(nn.Module):
         # GLM-5.3-Flash SwiGLU clamp (HF Glm5NextVisionPatchMerger).
         self.swiglu_limit = swiglu_limit
 
+    _MERGER_FUSED_MIN_ELEMENTS = 1_500_000
+
+    @staticmethod
+    def _in_npu_graph_capture() -> bool:
+        npu_mod = getattr(torch, "npu", None)
+        if npu_mod is None or not hasattr(npu_mod, "is_current_stream_capturing"):
+            return False
+        return bool(npu_mod.is_current_stream_capturing())
+
+    def _get_fused_gate_up(self) -> tuple[torch.Tensor, torch.Tensor | None]:
+        gw, uw = self.gate_proj.weight, self.up_proj.weight
+        gb, ub = self.gate_proj.bias, self.up_proj.bias
+        ver = (
+            gw._version,
+            uw._version,
+            gb._version if gb is not None else -1,
+            ub._version if ub is not None else -1,
+        )
+        cached = getattr(self, "_fused_gate_up_cache", None)
+        if cached is not None and cached[0] is gw and cached[1] is uw and cached[2] == ver:
+            return cached[3], cached[4]
+        with torch.no_grad():
+            inter = gw.shape[0]
+            w_buf = torch.cat((gw.detach(), uw.detach()), dim=0).contiguous()
+            gw.set_(w_buf.untyped_storage(), 0, tuple(gw.shape), tuple(gw.stride()))
+            uw.set_(
+                w_buf.untyped_storage(),
+                inter * gw.shape[1],
+                tuple(uw.shape),
+                tuple(uw.stride()),
+            )
+            b_buf: torch.Tensor | None = None
+            if gb is not None and ub is not None:
+                b_buf = torch.cat((gb.detach(), ub.detach()), dim=0).contiguous()
+                gb.set_(b_buf.untyped_storage(), 0, tuple(gb.shape), tuple(gb.stride()))
+                ub.set_(
+                    b_buf.untyped_storage(),
+                    inter,
+                    tuple(ub.shape),
+                    tuple(ub.stride()),
+                )
+        new_ver = (
+            gw._version,
+            uw._version,
+            gb._version if gb is not None else -1,
+            ub._version if ub is not None else -1,
+        )
+        self._fused_gate_up_cache = (gw, uw, new_ver, w_buf, b_buf)
+        return w_buf, b_buf
+
     def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
         hidden_state = self.proj(hidden_state)
         hidden_state = self.act1(self.post_projection_norm(hidden_state))
+        if (
+            hidden_state.device.type == "npu"
+            and hidden_state.ndim == 2
+            and self.act_fn is F.silu
+            and hidden_state.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and (self.gate_proj.bias is None) == (self.up_proj.bias is None)
+            and (
+                self._in_npu_graph_capture()
+                or hidden_state.shape[0] * self.gate_proj.weight.shape[0] >= self._MERGER_FUSED_MIN_ELEMENTS
+            )
+        ):
+            try:
+                from xllm.python.kernels_npu.triton.vision_merger_swiglu import triton_merger_clamped_swiglu
+            except ImportError:
+                triton_merger_clamped_swiglu = None
+            if triton_merger_clamped_swiglu is not None:
+                w_gu, b_gu = self._get_fused_gate_up()
+                gate_up = F.linear(hidden_state, w_gu, b_gu)
+                return self.down_proj(triton_merger_clamped_swiglu(gate_up, self.swiglu_limit))
         gate = self.gate_proj(hidden_state)
         up = self.up_proj(hidden_state)
         gate = gate.clamp(min=None, max=self.swiglu_limit)
