@@ -18,7 +18,13 @@ from __future__ import annotations
 
 import torch
 import torch_npu
-from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2, mla_preprocess_v2
+from xllm_kernel.ops.attention.mla import (
+    has_mla_preprocess_v2,
+    has_mla_prolog_v3,
+    is_mla_prolog_v3_ready,
+    mla_preprocess_v2,
+    mla_prolog_v3,
+)
 from xllm_kernel.ops.attention.mla.npu.weights import prepare_mla_preprocess_v2_q_b, prepare_mla_preprocess_v2_qkv
 from xllm_kernel.ops.gemm import matmul_ein_sum
 from xllm_kernel.ops.kv_cache import reshape_paged_cache
@@ -33,6 +39,9 @@ _NZ_CACHE_MODE = 3
 MLA_PREPROCESS_V2_MAX_TOKENS = 1024
 _MLA_PREPROCESS_V2_KV_LORA_RANK = 512
 _MLA_PREPROCESS_V2_QK_ROPE_HEAD_DIM = 64
+_MLA_PROLOG_V3_QK_NOPE_HEAD_DIM = 128
+_PROLOG_WEIGHT_QUANT_PER_CHANNEL = 2
+_PROLOG_QUANT_DISABLED = 0
 _KV_RMSNORM_ROPE_CACHE = getattr(
     torch_npu,
     "npu_kv_rmsnorm_rope_cache",
@@ -424,13 +433,106 @@ def deepseek_mla_preprocess_decode_dynamic(
     return q_c, q_c_scale, q_latent, q_pe
 
 
+def supports_mla_prolog_v3(
+    kv_cache: torch.Tensor,
+    rope_cache: torch.Tensor,
+    weight_dq: torch.Tensor,
+    weight_uq_qr: torch.Tensor,
+    weight_dkv_kr: torch.Tensor,
+    kv_lora_rank: int,
+    qk_nope_head_dim: int,
+    qk_rope_head_dim: int,
+) -> bool:
+    """Return whether fused ops-transformer mla_prolog_v3 can run on these tensors."""
+    if not is_mla_prolog_v3_ready():
+        return False
+    if (
+        kv_lora_rank != _MLA_PREPROCESS_V2_KV_LORA_RANK
+        or qk_nope_head_dim != _MLA_PROLOG_V3_QK_NOPE_HEAD_DIM
+        or qk_rope_head_dim != _MLA_PREPROCESS_V2_QK_ROPE_HEAD_DIM
+    ):
+        return False
+    if kv_cache.dtype != torch.bfloat16 or rope_cache.dtype != torch.bfloat16:
+        return False
+    if _mla_cache_mode(kv_cache) != "PA":
+        return False
+    get_npu_format = getattr(torch_npu, "get_npu_format", None)
+    if get_npu_format is None:
+        return False
+    nz_format = torch_npu.Format.FRACTAL_NZ
+    return all(get_npu_format(weight) == nz_format for weight in (weight_dq, weight_uq_qr, weight_dkv_kr))
+
+
+def deepseek_mla_preprocess_decode_prolog(
+    hidden: torch.Tensor,
+    weight_dq: torch.Tensor,
+    scale_dq: torch.Tensor,
+    weight_uq_qr: torch.Tensor,
+    scale_uq_qr: torch.Tensor,
+    w_uk: torch.Tensor,
+    weight_dkv_kr: torch.Tensor,
+    scale_dkv_kr: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    kv_norm_weight: torch.Tensor,
+    rope_cos: torch.Tensor,
+    rope_sin: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    kv_cache: torch.Tensor,
+    rope_cache: torch.Tensor,
+    q_norm_epsilon: float,
+    kv_norm_epsilon: float,
+    hidden_scale: torch.Tensor | None = None,
+    slot_mapping_int64: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse dynamic W8A8 MLA decode preprocessing via ops-transformer mla_prolog."""
+    num_tokens = hidden.shape[0]
+    if hidden_scale is None:
+        token_x, token_scale = dynamic_quant(hidden)
+    else:
+        token_x = hidden
+        token_scale = hidden_scale
+    cache_index = slot_mapping.to(torch.int64) if slot_mapping_int64 is None else slot_mapping_int64
+    query, query_rope, _scale_q_nope, q_c, q_c_scale = mla_prolog_v3(
+        token_x,
+        weight_dq,
+        weight_uq_qr,
+        w_uk,
+        weight_dkv_kr,
+        q_norm_weight,
+        kv_norm_weight,
+        kv_cache,
+        rope_cache,
+        rope_sin=rope_sin.reshape(num_tokens, -1),
+        rope_cos=rope_cos.reshape(num_tokens, -1),
+        cache_index=cache_index,
+        dequant_scale_x=token_scale.reshape(-1, 1),
+        dequant_scale_w_dq=scale_dq.reshape(1, -1),
+        dequant_scale_w_uq_qr=scale_uq_qr.reshape(1, -1),
+        dequant_scale_w_dkv_kr=scale_dkv_kr.reshape(1, -1),
+        rmsnorm_epsilon_cq=q_norm_epsilon,
+        rmsnorm_epsilon_ckv=kv_norm_epsilon,
+        cache_mode="PA_BSND",
+        query_norm_flag=True,
+        weight_quant_mode=_PROLOG_WEIGHT_QUANT_PER_CHANNEL,
+        kv_cache_quant_mode=_PROLOG_QUANT_DISABLED,
+        query_quant_mode=_PROLOG_QUANT_DISABLED,
+        qc_qr_scale=1.0,
+        kc_scale=1.0,
+    )
+    # Downstream quant_matmul expects a 1-D per-token scale matching dynamic_quant.
+    return q_c, q_c_scale.reshape(-1), query, query_rope
+
+
 __all__ = [
     "MLA_PREPROCESS_V2_MAX_TOKENS",
     "deepseek_mla_preprocess_decode",
     "deepseek_mla_preprocess_decode_dynamic",
+    "deepseek_mla_preprocess_decode_prolog",
     "deepseek_mla_preprocess_decode_v2",
     "has_mla_preprocess_v2",
+    "has_mla_prolog_v3",
     "prepare_mla_preprocess_v2_q_b",
     "prepare_mla_preprocess_v2_qkv",
     "supports_mla_preprocess_v2",
+    "supports_mla_prolog_v3",
 ]

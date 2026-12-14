@@ -31,6 +31,7 @@ GLM-5.2 structural deltas live here:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any, ClassVar, cast
 
@@ -46,7 +47,7 @@ from xllm.python.attention.attn_dp_collectives import (
     quantized_value_all_to_all_dp_tp,
 )
 from xllm.python.attention.attn_dp_layout import AttnDpLayout
-from xllm.python.attention.backend import AttentionBackend
+from xllm.python.attention.backend import AttentionBackend, MlaPreprocessContext
 from xllm.python.device_stream import get_device_stream
 from xllm.python.layers import ColumnParallelLinear
 from xllm.python.model_executor.cp_utils import (
@@ -77,6 +78,10 @@ from xllm.python.models.deepseek_v32 import (
 _MLAPO_V2_Q_LORA_RANK = 1536
 _MLAPO_V2_QK_NOPE_HEAD_DIM = 128
 _MLAPO_V2_V_HEAD_DIM = 128
+
+
+def _mla_prolog_enabled() -> bool:
+    return os.environ.get("XLLM_ENABLE_MLA_PROLOG", "1") != "0" and os.environ.get("G53_MLA_PROLOG", "1") != "0"
 
 
 def _load_w8a8_attention_projection(
@@ -527,6 +532,69 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
             or ctx.metadata.is_prefill
             or ctx.metadata.is_chunked_prefill
         )
+
+    def _can_use_mla_prolog(self, context: MlaPreprocessContext) -> bool:
+        supports = getattr(kernels, "supports_mla_prolog_v3", None)
+        if supports is None or not _mla_prolog_enabled():
+            return False
+        if not self._can_fuse_q_norm_quant():
+            return False
+        q_a_proj = getattr(self, "q_a_proj", None)
+        kv_a_proj = getattr(self, "kv_a_proj_with_mqa", None)
+        if not (
+            isinstance(q_a_proj, W8A8AttentionLinear)
+            and q_a_proj._dynamic_activation is True
+            and isinstance(kv_a_proj, W8A8AttentionLinear)
+            and kv_a_proj._dynamic_activation is True
+        ):
+            return False
+        return bool(
+            supports(
+                context.kv_cache,
+                context.rope_cache,
+                self.q_a_proj.weight,
+                self.q_b_proj.weight,
+                self.kv_a_proj_with_mqa.weight,
+                self.kv_lora_rank,
+                self.qk_nope_head_dim,
+                self.qk_rope_head_dim,
+            )
+        )
+
+    def _preprocess_decode(
+        self,
+        hidden: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+        context: MlaPreprocessContext,
+        hidden_scale: torch.Tensor | None = None,
+        slot_mapping_int64: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor, torch.Tensor]:
+        if self._can_use_mla_prolog(context):
+            num_tokens = hidden.shape[0]
+            q_c, q_c_scale, q_latent, q_pe = kernels.deepseek_mla_preprocess_decode_prolog(
+                hidden,
+                self.q_a_proj.weight,
+                self.q_a_proj.weight_scale,
+                self.q_b_proj.weight,
+                self.q_b_proj.weight_scale,
+                self.W_UK,
+                self.kv_a_proj_with_mqa.weight,
+                self.kv_a_proj_with_mqa.weight_scale,
+                self.q_a_layernorm.weight,
+                self.kv_a_layernorm.weight,
+                rope_cos,
+                rope_sin,
+                context.slot_mapping[:num_tokens],
+                context.kv_cache,
+                context.rope_cache,
+                self.q_a_layernorm.eps,
+                self.kv_a_layernorm.eps,
+                hidden_scale,
+                slot_mapping_int64[:num_tokens] if slot_mapping_int64 is not None else None,
+            )
+            return (q_c, q_c_scale), q_latent, q_pe
+        return super()._preprocess_decode(hidden, rope_cos, rope_sin, context, hidden_scale, slot_mapping_int64)
 
     def _select_topk(
         self,

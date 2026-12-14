@@ -71,7 +71,7 @@ def initialize_runtime() -> None:
         xllm_kernel = _load_kernel_package()
 
         from xllm_kernel.ops.attention.gdn.mega import has_mega_gdn_mtp_decode_varlen
-        from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2
+        from xllm_kernel.ops.attention.mla import has_mla_preprocess_v2, has_mla_prolog_v3
         from xllm_kernel.ops.collectives import HCCL_OPERATIONS, has_matmul_reduce_scatter
         from xllm_kernel.ops.gemm import has_grouped_matmul_out
         from xllm_kernel.ops.moe import (
@@ -118,6 +118,7 @@ def initialize_runtime() -> None:
                 *(("grouped_matmul_out",) if has_grouped_matmul_out() else ()),
                 "pack_fractal_nz",
                 *(("mla_preprocess_v2",) if has_mla_preprocess_v2() else ()),
+                *(("mla_prolog_v3",) if has_mla_prolog_v3() else ()),
                 "dequant_swiglu_quant",
                 "moe_gating_top_k_hash",
                 "moe_gating_top_k_softmax",

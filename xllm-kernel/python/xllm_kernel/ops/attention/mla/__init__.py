@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from functools import cache
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Optional
 
 from xllm_kernel.catalog import BackendModule, Operation
@@ -59,6 +60,21 @@ def has_mla_preprocess_v2() -> bool:
     from xllm_kernel import _ascendc_opp  # noqa: F401
 
     return bool(torch.ops.xllm_kernel.has_mla_preprocess_v2())
+
+
+@cache
+def has_mla_prolog_v3() -> bool:
+    """Return whether cann_ops_transformer exports the MLA prolog bindings."""
+    if find_spec("cann_ops_transformer") is None:
+        return False
+    import cann_ops_transformer
+
+    return all(hasattr(cann_ops_transformer, fn) for _, fn, _ in CANN_BINDINGS)
+
+
+def is_mla_prolog_v3_ready() -> bool:
+    """Return whether mla_prolog_v3 has been prepared by xllm_kernel.initialize."""
+    return _CANN_OPERATIONS["mla_prolog_v3"].prepared is not None
 
 
 def mla_preprocess_v2(
