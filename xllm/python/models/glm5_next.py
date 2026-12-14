@@ -1455,14 +1455,34 @@ class Glm5NextMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up = self.gate_up_proj(x)
-        gate, up = gate_up.chunk(2, dim=-1)
-        # GLM-5.3-Flash SwiGLU clamp (matches HF Glm5NextTextMLP).
-        gate = gate.clamp(min=None, max=self.swiglu_limit)
-        up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-        out = self.down_proj(F.silu(gate) * up)
+        out = self.down_proj(_glm5_clipped_swiglu(gate_up, self.swiglu_limit))
         if self.reduce_output:
             distributed.all_reduce_(out)
         return out
+
+
+_CLIPPED_SWIGLU_GRAPH_MIN_NUMEL = 6144
+
+
+def _glm5_clipped_swiglu(gate_up: torch.Tensor, limit: float) -> torch.Tensor:
+    if (
+        0.0 < limit < 1_000_000.0
+        and gate_up.device.type == "npu"
+        and gate_up.numel() > 0
+        and (not in_acl_graph() or gate_up.numel() >= _CLIPPED_SWIGLU_GRAPH_MIN_NUMEL)
+    ):
+        return torch_npu.npu_clipped_swiglu(
+            gate_up,
+            dim=-1,
+            alpha=1.0,
+            limit=limit,
+            bias=0.0,
+            interleaved=False,
+        )
+    gate, up = gate_up.chunk(2, dim=-1)
+    gate = gate.clamp(min=None, max=limit)
+    up = up.clamp(min=-limit, max=limit)
+    return F.silu(gate) * up
 
 
 def _local_expert_range(cfg: Glm5NextConfig) -> tuple[int, int, int]:
@@ -1531,11 +1551,7 @@ class Glm5NextExperts(nn.Module):
             expert_idx = expert_idx[0]
             top_k_pos, token_idx = torch.where(mask[expert_idx])
             gate_up = F.linear(hidden_states[token_idx], self.gate_up_proj[expert_idx])
-            gate, up = gate_up.chunk(2, dim=-1)
-            # GLM-5.3-Flash SwiGLU clamp (matches HF Glm5NextTextExperts).
-            gate = gate.clamp(min=None, max=self.swiglu_limit)
-            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-            current = F.linear(F.silu(gate) * up, self.down_proj[expert_idx])
+            current = F.linear(_glm5_clipped_swiglu(gate_up, self.swiglu_limit), self.down_proj[expert_idx])
             current = current * top_k_weights[token_idx, top_k_pos, None]
             final_f32[token_idx, top_k_pos] += current.float()
         return final_f32.sum(1).to(hidden_states.dtype)
@@ -1578,14 +1594,12 @@ class Glm5NextExperts(nn.Module):
             gate_up_w.transpose(1, 2),
         ).squeeze(1)  # [N, 2*inter_dim]
 
-        gate, up = gate_up.chunk(2, dim=-1)
-        gate = gate.clamp(min=None, max=self.swiglu_limit)
-        up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+        activated = _glm5_clipped_swiglu(gate_up, self.swiglu_limit)
 
         # Batched down projection.
         # [N, 1, inter_dim] × [N, inter_dim, hidden] → [N, 1, hidden]
         current = torch.bmm(
-            (F.silu(gate) * up).unsqueeze(1),
+            activated.unsqueeze(1),
             down_w.transpose(1, 2),
         ).squeeze(1)  # [N, hidden]
 
