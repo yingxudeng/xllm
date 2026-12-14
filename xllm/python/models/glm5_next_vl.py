@@ -378,11 +378,29 @@ class VisionBlock(nn.Module):
         split_sizes: list[int],
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
-        hidden_states = hidden_states + self.attn(
+        attn_out = self.attn(
             self.norm1(hidden_states),
             split_sizes=split_sizes,
             position_embeddings=position_embeddings,
         )
+        if (
+            hidden_states.device.type == "npu"
+            and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and hidden_states.dtype == attn_out.dtype
+            and hidden_states.dtype == self.norm2.weight.dtype
+            and hidden_states.numel() > 0
+        ):
+            npu_ops = getattr(torch.ops, "npu", None)
+            npu_add_rms_norm = getattr(npu_ops, "npu_add_rms_norm", None) if npu_ops is not None else None
+            if npu_add_rms_norm is not None:
+                normed, _, hidden_states = npu_add_rms_norm(
+                    hidden_states,
+                    attn_out,
+                    self.norm2.weight,
+                    self.norm2.variance_epsilon,
+                )
+                return hidden_states + self.mlp(normed)
+        hidden_states = hidden_states + attn_out
         hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
         return hidden_states
 
