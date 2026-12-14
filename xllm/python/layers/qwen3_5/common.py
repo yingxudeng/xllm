@@ -130,6 +130,22 @@ class PartialRotaryEmbedding(nn.Module):
 
     def build_mrope_cos_sin(self, positions: torch.Tensor) -> torch.Tensor:
         """Gather the three-axis cosine/sine rows consumed by fused mRoPE."""
+        if positions.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.mrope_cos_sin import (
+                    supports_triton_build_mrope_cos_sin,
+                    triton_build_mrope_cos_sin,
+                )
+                from xllm.python.model_executor.forward_context import in_acl_graph
+
+                if supports_triton_build_mrope_cos_sin(
+                    self.cos_sin_cache,
+                    positions,
+                    in_graph=in_acl_graph(),
+                ):
+                    return triton_build_mrope_cos_sin(self.cos_sin_cache, positions)
+            except Exception:
+                pass
         rows = positions.shape[-1]
         cos_sin = self.cos_sin_cache.new_empty((rows, 3 * self.rotary_dim))
         if positions.dim() == 1:
