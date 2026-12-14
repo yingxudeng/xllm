@@ -27,6 +27,7 @@ Deepstack flow:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -440,62 +441,102 @@ class Qwen3VLVisionTransformer(nn.Module):
         )
 
         self.to(dtype=dtype, device=device)
+        self._pos_embed_cache: OrderedDict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
+        self._rotary_cache: OrderedDict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
+        self._max_grid_cache_entries = 64
 
     # -- position helpers --------------------------------------------------
 
+    def _get_cached_rotary_2d(self, h: int, w: int) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (h, w)
+        cached = self._rotary_cache.get(key)
+        if cached is not None:
+            self._rotary_cache.move_to_end(key)
+            return cached
+        ids = vision_spatial_position_ids(h, w, self.spatial_merge_size, self.device)
+        cos, sin = self.rotary_pos_emb(ids)
+        entry = (cos.contiguous(), sin.contiguous())
+        self._rotary_cache[key] = entry
+        if len(self._rotary_cache) > self._max_grid_cache_entries:
+            self._rotary_cache.popitem(last=False)
+        return entry
+
     def _compute_rot_pos_emb(self, grid_thw_list: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
-        pos_ids: list[torch.Tensor] = []
-        merge_size = self.spatial_merge_size
+        cos_parts: list[torch.Tensor] = []
+        sin_parts: list[torch.Tensor] = []
         for t, h, w in grid_thw_list:
-            ids = vision_spatial_position_ids(h, w, merge_size, self.device)
+            cos, sin = self._get_cached_rotary_2d(h, w)
             if t > 1:
-                ids = ids.repeat(t, 1)
-            pos_ids.append(ids)
-        cos, sin = self.rotary_pos_emb(torch.cat(pos_ids, dim=0))
-        return cos, sin
+                cos = cos.repeat(t, 1)
+                sin = sin.repeat(t, 1)
+            cos_parts.append(cos)
+            sin_parts.append(sin)
+        if len(cos_parts) == 1:
+            return cos_parts[0], sin_parts[0]
+        return torch.cat(cos_parts, dim=0), torch.cat(sin_parts, dim=0)
+
+    def _get_cached_pos_embed_grid(self, h: int, w: int) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (h, w)
+        cached = self._pos_embed_cache.get(key)
+        if cached is not None:
+            self._pos_embed_cache.move_to_end(key)
+            return cached
+        num_grid = self.num_grid_per_side
+        m_size = self.spatial_merge_size
+        h_idxs = torch.linspace(0, num_grid - 1, h, dtype=torch.float32, device=self.device)
+        w_idxs = torch.linspace(0, num_grid - 1, w, dtype=torch.float32, device=self.device)
+
+        h_floor = h_idxs.to(torch.long)
+        w_floor = w_idxs.to(torch.long)
+        h_ceil = torch.clamp(h_floor + 1, max=num_grid - 1)
+        w_ceil = torch.clamp(w_floor + 1, max=num_grid - 1)
+
+        dh = h_idxs - h_floor
+        dw = w_idxs - w_floor
+
+        dh_grid, dw_grid = torch.meshgrid(dh, dw, indexing="ij")
+        h_floor_grid, w_floor_grid = torch.meshgrid(h_floor, w_floor, indexing="ij")
+        h_ceil_grid, w_ceil_grid = torch.meshgrid(h_ceil, w_ceil, indexing="ij")
+
+        w11 = dh_grid * dw_grid
+        w10 = dh_grid - w11
+        w01 = dw_grid - w11
+        w00 = 1 - dh_grid - w01
+
+        h_grid = torch.stack([h_floor_grid, h_floor_grid, h_ceil_grid, h_ceil_grid])
+        w_grid = torch.stack([w_floor_grid, w_ceil_grid, w_floor_grid, w_ceil_grid])
+        indices = (
+            (h_grid * num_grid + w_grid)
+            .reshape(4, h // m_size, m_size, w // m_size, m_size)
+            .permute(0, 1, 3, 2, 4)
+            .reshape(4, -1)
+            .contiguous()
+        )
+        weights = (
+            torch.stack([w00, w01, w10, w11], dim=0)
+            .reshape(4, h // m_size, m_size, w // m_size, m_size)
+            .permute(0, 1, 3, 2, 4)
+            .reshape(4, -1, 1)
+            .to(self.pos_embed.weight.dtype)
+            .contiguous()
+        )
+        entry = (indices, weights)
+        self._pos_embed_cache[key] = entry
+        if len(self._pos_embed_cache) > self._max_grid_cache_entries:
+            self._pos_embed_cache.popitem(last=False)
+        return entry
 
     def _fast_pos_embed_interpolate(self, grid_thw_list: list[list[int]]) -> torch.Tensor:
         """Bilinearly interpolate the learned pos_embed to each image's grid."""
-        num_grid = self.num_grid_per_side
-        m_size = self.spatial_merge_size
         hidden_dim = self.pos_embed.embedding_dim
-
         outputs = []
         for t, h, w in grid_thw_list:
-            h_idxs = torch.linspace(0, num_grid - 1, h, dtype=torch.float32, device=self.device)
-            w_idxs = torch.linspace(0, num_grid - 1, w, dtype=torch.float32, device=self.device)
-
-            h_floor = h_idxs.to(torch.long)
-            w_floor = w_idxs.to(torch.long)
-            h_ceil = torch.clamp(h_floor + 1, max=num_grid - 1)
-            w_ceil = torch.clamp(w_floor + 1, max=num_grid - 1)
-
-            dh = h_idxs - h_floor
-            dw = w_idxs - w_floor
-
-            dh_grid, dw_grid = torch.meshgrid(dh, dw, indexing="ij")
-            h_floor_grid, w_floor_grid = torch.meshgrid(h_floor, w_floor, indexing="ij")
-            h_ceil_grid, w_ceil_grid = torch.meshgrid(h_ceil, w_ceil, indexing="ij")
-
-            w11 = dh_grid * dw_grid
-            w10 = dh_grid - w11
-            w01 = dw_grid - w11
-            w00 = 1 - dh_grid - w01
-
-            h_grid = torch.stack([h_floor_grid, h_floor_grid, h_ceil_grid, h_ceil_grid])
-            w_grid = torch.stack([w_floor_grid, w_ceil_grid, w_floor_grid, w_ceil_grid])
-            indices = (h_grid * num_grid + w_grid).reshape(4, -1)
-            weights = torch.stack([w00, w01, w10, w11], dim=0).reshape(4, -1, 1)
-            embeds = self.pos_embed(indices)  # (4, h*w, hidden_dim)
-            embeds = embeds * weights.to(embeds.dtype)
-            combined = embeds.sum(dim=0)  # (h*w, hidden_dim)
-
-            combined = combined.reshape(h // m_size, m_size, w // m_size, m_size, hidden_dim)
-            combined = combined.permute(0, 2, 1, 3, 4).reshape(1, -1, hidden_dim)
-            repeated = combined.expand(t, -1, -1).reshape(-1, hidden_dim)
-            outputs.append(repeated)
-
-        return torch.cat(outputs, dim=0)
+            indices, weights = self._get_cached_pos_embed_grid(h, w)
+            combined = (self.pos_embed(indices) * weights).sum(dim=0)
+            if t > 1:
+                combined = combined.unsqueeze(0).expand(t, -1, -1).reshape(-1, hidden_dim)
+            outputs.append(combined)
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
     # -- forward -----------------------------------------------------------
 
@@ -515,14 +556,14 @@ class Qwen3VLVisionTransformer(nn.Module):
         hidden_states = pixel_values.to(self.patch_embed.weight, non_blocking=True)
 
         L = hidden_states.shape[0]
-        hidden_states = hidden_states.view(
-            L,
-            -1,
-            self.temporal_patch_size,
-            self.patch_size,
-            self.patch_size,
+        # patch_embed is a Conv3d with stride == kernel_size, which is algebraically
+        # identical to a single 2-D linear projection over flattened patches and
+        # avoids 5-D NDC1HWC0 format overhead on Ascend NPU.
+        hidden_states = F.linear(
+            hidden_states.reshape(L, -1),
+            self.patch_embed.weight.reshape(self.hidden_size, -1),
+            self.patch_embed.bias,
         )
-        hidden_states = self.patch_embed(hidden_states).view(L, self.hidden_size)
         hidden_states = hidden_states + self._fast_pos_embed_interpolate(grid_thw_list)
 
         rotary_cos, rotary_sin = self._compute_rot_pos_emb(grid_thw_list)
