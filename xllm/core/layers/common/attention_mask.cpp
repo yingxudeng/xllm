@@ -15,6 +15,9 @@ limitations under the License.
 
 #include "attention_mask.h"
 
+#include <cstdint>
+#include <limits>
+
 namespace xllm {
 namespace layer {
 
@@ -23,18 +26,16 @@ AttentionMask::AttentionMask(at::Device device,
                              float mask_value) {
   int max_seq_len = 128;
   seq_len_cached_ = max_seq_len;
-  auto bias_cache =
-      torch::tril(torch::ones({max_seq_len, max_seq_len}, torch::kBool))
-          .view({max_seq_len, max_seq_len});
-  bias_cache = ~bias_cache;
   if (dtype == torch::kFloat16) {
     mask_value_ = -std::numeric_limits<float>::infinity();
   } else {
     mask_value_ = mask_value;
   }
-  atten_mask_cache_ = torch::zeros({max_seq_len, max_seq_len})
-                          .masked_fill(bias_cache, mask_value_)
-                          .to(device);
+  const torch::TensorOptions mask_options =
+      torch::TensorOptions().dtype(torch::kFloat32).device(device);
+  atten_mask_cache_ =
+      torch::full({max_seq_len, max_seq_len}, mask_value_, mask_options)
+          .triu_(1);
 }
 
 torch::Tensor AttentionMask::get_attn_mask(int64_t max_s,
@@ -49,15 +50,12 @@ torch::Tensor AttentionMask::gen_append_mask(int32_t q_len,
                                              int32_t max_kv_len,
                                              torch::Dtype dtype,
                                              torch::Device device) {
-  int diagonal = kv_len - q_len;
-  auto options = torch::TensorOptions().dtype(torch::kBool).device(device);
-  auto bias = torch::tril(torch::ones({q_len, max_kv_len}, options), diagonal);
-  bias = ~bias;
-
-  auto mask_options = torch::TensorOptions().dtype(dtype).device(device);
-  auto mask = torch::zeros({q_len, max_kv_len}, mask_options)
-                  .masked_fill(bias, mask_value_);
-  return mask;
+  const int64_t diagonal = static_cast<int64_t>(kv_len) - q_len + 1;
+  const torch::TensorOptions mask_options =
+      torch::TensorOptions().dtype(dtype).device(device);
+  torch::Tensor mask =
+      torch::full({q_len, max_kv_len}, mask_value_, mask_options);
+  return mask.triu_(diagonal);
 }
 
 void AttentionMask::update_attn_cache(torch::Dtype dtype,
@@ -65,15 +63,10 @@ void AttentionMask::update_attn_cache(torch::Dtype dtype,
                                       int64_t seqlen) {
   if (seqlen > seq_len_cached_ || atten_mask_cache_.dtype() != dtype) {
     seq_len_cached_ = seqlen;
-
-    auto options = torch::TensorOptions().dtype(torch::kBool).device(device);
-    auto bias_cache = torch::tril(torch::ones({seqlen, seqlen}, options));
-    bias_cache = ~bias_cache;
-
-    auto mask_options = torch::TensorOptions().dtype(dtype).device(device);
-    auto mask_atten_cache = torch::zeros({seqlen, seqlen}, mask_options)
-                                .masked_fill(bias_cache, mask_value_);
-    atten_mask_cache_ = mask_atten_cache;
+    const torch::TensorOptions mask_options =
+        torch::TensorOptions().dtype(dtype).device(device);
+    atten_mask_cache_ =
+        torch::full({seqlen, seqlen}, mask_value_, mask_options).triu_(1);
   }
 }
 

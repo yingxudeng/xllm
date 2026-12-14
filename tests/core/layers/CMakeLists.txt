@@ -28,6 +28,17 @@ cc_test(
 
 cc_test(
   NAME
+    attention_mask_test
+  SRCS
+    attention_mask_test.cpp
+  DEPS
+    :common_layers
+    torch
+    GTest::gtest_main
+)
+
+cc_test(
+  NAME
     attention_metadata_builder_test
   SRCS
     attention_metadata_builder_test.cpp
