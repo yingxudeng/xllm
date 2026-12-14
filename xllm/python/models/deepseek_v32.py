@@ -649,8 +649,19 @@ class W8A8DynamicLinear(nn.Module):
 
 
 def _swiglu_with_clamp(x: torch.Tensor, limit: float) -> torch.Tensor:
-    gate, up = x.chunk(2, dim=-1)
     if 0.0 < limit < 1_000_000.0:
+        if x.device.type == "npu" and x.numel() > 0:
+            import torch_npu
+
+            return torch_npu.npu_clipped_swiglu(
+                x,
+                dim=-1,
+                alpha=1.0,
+                limit=limit,
+                bias=0.0,
+                interleaved=False,
+            )
+        gate, up = x.chunk(2, dim=-1)
         gate = gate.float().clamp_max(limit)
         up = up.float().clamp(min=-limit, max=limit)
         return (torch.nn.functional.silu(gate) * up).to(x.dtype)

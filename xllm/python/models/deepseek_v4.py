@@ -1139,15 +1139,29 @@ class DeepseekV4MoE(nn.Module):
                 group_list=group_list,
                 output_dtype=torch.bfloat16,
             )[0]
-            gate, up = gemm1.chunk(2, dim=-1)
-            gate = gate.float()
-            up = up.float()
             limit = self.cfg.swiglu_limit
-            if 0.0 < limit < 1_000_000.0:
-                gate = gate.clamp_max(limit)
-                up = up.clamp(min=-limit, max=limit)
-            silu = F.silu if in_acl_graph() else torch_npu.npu_silu
-            act_i8, act_scale = kernels.dynamic_quant((silu(gate) * up).to(torch.bfloat16))
+            if gemm1.device.type == "npu" and gemm1.numel() > 0:
+                if 0.0 < limit < 1_000_000.0:
+                    activated = torch_npu.npu_clipped_swiglu(
+                        gemm1,
+                        dim=-1,
+                        alpha=1.0,
+                        limit=limit,
+                        bias=0.0,
+                        interleaved=False,
+                    )
+                else:
+                    activated = kernels.silu_and_mul(gemm1)
+                act_i8, act_scale = kernels.dynamic_quant(activated)
+            else:
+                gate, up = gemm1.chunk(2, dim=-1)
+                gate = gate.float()
+                up = up.float()
+                if 0.0 < limit < 1_000_000.0:
+                    gate = gate.clamp_max(limit)
+                    up = up.clamp(min=-limit, max=limit)
+                silu = F.silu if in_acl_graph() else torch_npu.npu_silu
+                act_i8, act_scale = kernels.dynamic_quant((silu(gate) * up).to(torch.bfloat16))
             gemm2: torch.Tensor = grouped_matmul(
                 x=[act_i8],
                 weight=[self.experts_w2],
