@@ -1301,9 +1301,12 @@ class DeepseekV3Indexer(nn.Module):
             k = self._apply_interleaved_rope(k, cos_sin)
         else:
             _validate_rope_cos_sin(cos_sin, k, self.rope_dim, False, "indexer cache K")
-            k_pe, k_nope = torch.split(k, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1)
-            k_pe = apply_rotary_half(k_pe.unsqueeze(1), *cos_sin).squeeze(1)
-            k = torch.cat([k_pe, k_nope], dim=-1)
+            if k.device.type in ("npu", "privateuseone") and hasattr(kernels, "rope_siso"):
+                kernels.rope_siso(k.unsqueeze(1), *cos_sin, rope_dim=self.rope_dim)
+            else:
+                k_pe, k_nope = torch.split(k, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1)
+                k_pe = apply_rotary_half(k_pe.unsqueeze(1), *cos_sin).squeeze(1)
+                k = torch.cat([k_pe, k_nope], dim=-1)
         if ctx.cp_context is not None:
             # Only the padded K rows obey the equal-size CP gather contract.
             k = cp_gather_kv(k, ctx.cp_context).contiguous()
@@ -1334,6 +1337,9 @@ class DeepseekV3Indexer(nn.Module):
         if self.indexer_rope_interleave:
             return self._apply_interleaved_rope(q, cos_sin)
         _validate_rope_cos_sin(cos_sin, q, self.rope_dim, False, "indexer query")
+        if q.device.type in ("npu", "privateuseone") and hasattr(kernels, "rope_siso"):
+            kernels.rope_siso(q, *cos_sin, rope_dim=self.rope_dim)
+            return q
         q_pe, q_nope = torch.split(q, [self.rope_dim, self.head_dim - self.rope_dim], dim=-1)
         q_pe = apply_rotary_half(q_pe, *cos_sin)
         return torch.cat([q_pe, q_nope], dim=-1)

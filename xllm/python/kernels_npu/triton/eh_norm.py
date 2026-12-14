@@ -89,15 +89,17 @@ def fused_eh_norm(
         raise ValueError("embed and carried must have identical dtypes")
 
     original_shape = embed.shape
-    feature_dim = embed.shape[-1]
-    embed_2d = embed.reshape(-1, feature_dim)
-    carried_2d = carried.reshape(-1, feature_dim)
+    feature_dim = original_shape[-1]
+    embed_2d = embed if embed.ndim == 2 else embed.reshape(-1, feature_dim)
+    carried_2d = carried if carried.ndim == 2 else carried.reshape(-1, feature_dim)
     if embed_2d.stride(-1) != 1:
         embed_2d = embed_2d.contiguous()
     if carried_2d.stride(-1) != 1:
         carried_2d = carried_2d.contiguous()
-    enorm_weight = enorm_weight.contiguous()
-    hnorm_weight = hnorm_weight.contiguous()
+    if not enorm_weight.is_contiguous():
+        enorm_weight = enorm_weight.contiguous()
+    if not hnorm_weight.is_contiguous():
+        hnorm_weight = hnorm_weight.contiguous()
     if enorm_weight.shape != (feature_dim,) or hnorm_weight.shape != (feature_dim,):
         raise ValueError("norm weights must match the final input dimension")
 
@@ -108,7 +110,9 @@ def fused_eh_norm(
     num_rows = embed_2d.shape[0]
     rows_per_block = max(1, min(32, 4096 // block_feature))
     output = torch.empty(num_rows, 2 * feature_dim, dtype=embed.dtype, device=embed.device)
-    grid = (triton.cdiv(num_rows, rows_per_block),)
+    if num_rows == 0:
+        return output if len(original_shape) == 2 else output.reshape(*original_shape[:-1], 2 * feature_dim)
+    grid = ((num_rows + rows_per_block - 1) // rows_per_block,)
     _fused_eh_norm_kernel[grid](
         embed_2d,
         carried_2d,
@@ -125,7 +129,7 @@ def fused_eh_norm(
         ROWS_PER_BLOCK=rows_per_block,
         num_warps=4,
     )
-    return output.reshape(*original_shape[:-1], 2 * feature_dim)
+    return output if len(original_shape) == 2 else output.reshape(*original_shape[:-1], 2 * feature_dim)
 
 
 __all__ = ["fused_eh_norm"]
