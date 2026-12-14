@@ -60,6 +60,42 @@ def _can_use_fused_remap(
     )
 
 
+def _try_triton_fill_wide_remap(
+    *,
+    out: torch.Tensor,
+    packed_prefix: torch.Tensor,
+    tail_slots: torch.Tensor,
+    layout: KVShardLayout,
+) -> bool:
+    if out.device.type != "npu":
+        return False
+    try:
+        from xllm.python.kernels_npu.triton.sfa_dcp_wide_remap import (
+            can_use_triton_fill_wide_remap,
+            triton_fill_wide_remap,
+        )
+    except ImportError:
+        return False
+    if not can_use_triton_fill_wide_remap(
+        out,
+        packed_prefix,
+        tail_slots,
+        physical_block_size=int(layout.physical_block_size),
+        dcp_size=int(layout.dcp_size),
+    ):
+        return False
+    triton_fill_wide_remap(
+        out=out,
+        packed_prefix=packed_prefix,
+        tail_slots=tail_slots,
+        physical_block_size=int(layout.physical_block_size),
+        dcp_size=int(layout.dcp_size),
+        dcp_rank=int(layout.dcp_rank),
+        invalid_slot=int(layout.INVALID_SLOT),
+    )
+    return True
+
+
 def _fill_wide_remap(
     *,
     out: torch.Tensor,
@@ -74,6 +110,13 @@ def _fill_wide_remap(
     prefix's ``-1`` padding drops the newest force-selected tokens from every
     decode step.
     """
+    if _try_triton_fill_wide_remap(
+        out=out,
+        packed_prefix=packed_prefix,
+        tail_slots=tail_slots,
+        layout=layout,
+    ):
+        return
     index_topk = int(packed_prefix.shape[-1])
     owned_prefix = (packed_prefix >= 0).sum(dim=-1, keepdim=True)
     tail_offsets = owned_prefix + torch.arange(
