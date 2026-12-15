@@ -378,8 +378,11 @@ class KdaLinearAttentionMixin:
             if conv_write_idx is None or ssm_write_idx is None:
                 conv_write_idx = idx
                 ssm_write_idx = idx * ssm_checkpoint_stride
-            conv_cache_base.index_copy_(0, conv_write_idx, conv_state)
-            ssm_cache.index_copy_(0, ssm_write_idx, final_state.float().contiguous())
+            if not _kda_scatter_states(
+                conv_cache_base, conv_write_idx, conv_state, ssm_cache, ssm_write_idx, final_state
+            ):
+                conv_cache_base.index_copy_(0, conv_write_idx, conv_state)
+                ssm_cache.index_copy_(0, ssm_write_idx, final_state.float().contiguous())
         # multi-seq path reshaped mixed_qkv to [num_seqs, ...]; flatten the
         # output back to [1, T, ...] so the KDA forward's hidden_shape [1, T]
         # aligns for o_norm / o_proj.
@@ -515,3 +518,32 @@ class KdaLinearAttentionMixin:
             state_v_first=True,
         )
         return core_out.view(1, num_seqs * rows_per_seq, nh, head_dim)
+
+
+_TRITON_KDA_SCATTER_STATES: object = None
+_TRITON_KDA_SCATTER_LOADED = False
+
+
+def _kda_scatter_states(
+    conv_cache: torch.Tensor,
+    conv_write_idx: torch.Tensor,
+    conv_state: torch.Tensor,
+    ssm_cache: torch.Tensor,
+    ssm_write_idx: torch.Tensor,
+    final_state: torch.Tensor,
+) -> bool:
+    global _TRITON_KDA_SCATTER_STATES, _TRITON_KDA_SCATTER_LOADED
+    if not _TRITON_KDA_SCATTER_LOADED:
+        try:
+            from xllm.python.kernels_npu.triton.kda_state_scatter import triton_kda_scatter_states
+
+            _TRITON_KDA_SCATTER_STATES = triton_kda_scatter_states
+        except Exception:
+            _TRITON_KDA_SCATTER_STATES = None
+        _TRITON_KDA_SCATTER_LOADED = True
+    fn = _TRITON_KDA_SCATTER_STATES
+    return (
+        bool(fn(conv_cache, conv_write_idx, conv_state, ssm_cache, ssm_write_idx, final_state))
+        if callable(fn)
+        else False
+    )
