@@ -220,21 +220,30 @@ class AscendSFADCPImpl:
         block_table = attn_metadata.dcp_context.kv_gather_block_table
         assert valid_block_ids is not None and block_table is not None
         kv_nope = kv_cache[0]
-        kv = torch.index_select(kv_nope, 0, valid_block_ids)
         key_rope = kv_cache[1] if len(kv_cache) >= 2 else None
         if not has_rope_dim(key_rope):
+            kv = torch.index_select(kv_nope, 0, valid_block_ids)
             attn_metadata.dcp_context.gather_context = start_all_gather(kv, dim=0, group=self.dcp_group)
             return
-        key_rope_blocks = torch.index_select(key_rope, 0, valid_block_ids)
-        if kv.shape[:-1] != key_rope_blocks.shape[:-1] or kv.dtype != key_rope_blocks.dtype:
+        if kv_nope.shape[:-1] != key_rope.shape[:-1] or kv_nope.dtype != key_rope.dtype:
             raise RuntimeError(
                 "Cannot fuse DCP KV gather for KV/nope and KV/rope caches with "
-                f"shapes {tuple(kv.shape)} / {tuple(key_rope_blocks.shape)} "
-                f"and dtypes {kv.dtype} / {key_rope_blocks.dtype}."
+                f"shapes {tuple(kv_nope.shape)} / {tuple(key_rope.shape)} "
+                f"and dtypes {kv_nope.dtype} / {key_rope.dtype}."
             )
-        attn_metadata.dcp_context.gather_context = start_all_gather(
-            torch.cat([kv, key_rope_blocks], dim=-1), dim=0, group=self.dcp_group
-        )
+        packed_kv = None
+        if kv_nope.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.sfa_dcp_ops import triton_dcp_gather_pack_kv_rope
+            except ImportError:
+                triton_dcp_gather_pack_kv_rope = None
+            if triton_dcp_gather_pack_kv_rope is not None:
+                packed_kv = triton_dcp_gather_pack_kv_rope(kv_nope, key_rope, valid_block_ids)
+        if packed_kv is None:
+            kv = torch.index_select(kv_nope, 0, valid_block_ids)
+            key_rope_blocks = torch.index_select(key_rope, 0, valid_block_ids)
+            packed_kv = torch.cat([kv, key_rope_blocks], dim=-1)
+        attn_metadata.dcp_context.gather_context = start_all_gather(packed_kv, dim=0, group=self.dcp_group)
 
     def _remap_sparse_indices(self, topk_indices: torch.Tensor) -> torch.Tensor:
         index_topk = int(self._dcp_index_topk)
@@ -401,7 +410,6 @@ class AscendSFADCPImpl:
             sparse_mode=0,
             return_lse=True,
         )
-        softmax_lse = softmax_max + torch.log(softmax_sum)
         from xllm.python.kernels_npu.triton.dcp_packed_a2a import (
             fused_dcp_lse_combine,
             pack_dcp_output_lse,
@@ -409,11 +417,20 @@ class AscendSFADCPImpl:
         )
 
         num_tokens, num_heads, head_dim = (int(x) for x in sfa_output.shape)
-        softmax_lse = normalize_attention_lse(softmax_lse, num_tokens, num_heads)
         dcp_size = int(self.dcp_size)
         send_shape = packed_send_shape(num_tokens, num_heads, head_dim, dcp_size, scatter_dim=1, dtype=sfa_output.dtype)
         send = torch.empty(send_shape, dtype=sfa_output.dtype, device=sfa_output.device)
         recv = torch.empty(send_shape, dtype=sfa_output.dtype, device=sfa_output.device)
-        pack_dcp_output_lse(sfa_output, softmax_lse, dcp_size, scatter_dim=1, send=send)
+        fused_packed = False
+        if sfa_output.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.sfa_dcp_ops import triton_pack_dcp_output_max_sum
+            except ImportError:
+                triton_pack_dcp_output_max_sum = None
+            if triton_pack_dcp_output_max_sum is not None:
+                fused_packed = triton_pack_dcp_output_max_sum(sfa_output, softmax_max, softmax_sum, dcp_size, send)
+        if not fused_packed:
+            softmax_lse = normalize_attention_lse(softmax_max + torch.log(softmax_sum), num_tokens, num_heads)
+            pack_dcp_output_lse(sfa_output, softmax_lse, dcp_size, scatter_dim=1, send=send)
         dist.all_to_all_single(recv, send, group=self.dcp_group)
         return fused_dcp_lse_combine(recv, head_dim, scatter_dim=1)
