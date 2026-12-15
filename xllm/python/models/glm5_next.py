@@ -1590,6 +1590,16 @@ class Glm5NextExperts(nn.Module):
         ).squeeze(1)  # [N, hidden]
 
         # Apply router weights and accumulate in fp32 for determinism.
+        if current.device.type in ("npu", "privateuseone"):
+            from xllm.python.kernels_npu.triton.moe_weighted_reduce import (
+                can_use_fused_weighted_expert_sum,
+                fused_weighted_expert_sum,
+            )
+
+            if can_use_fused_weighted_expert_sum(
+                current, flat_weights, n_tokens, topk, hidden, graph_mode=in_acl_graph()
+            ):
+                return fused_weighted_expert_sum(current, flat_weights, n_tokens, topk, hidden, hidden_states.dtype)
         current = (current * flat_weights.unsqueeze(-1)).float()
         current = current.view(n_tokens, topk, hidden)
         return current.sum(1).to(hidden_states.dtype)
