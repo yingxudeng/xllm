@@ -261,13 +261,33 @@ class SamAttention(nn.Module):
                 (h, w),
                 (h, w),
             )
-            attn_bias = rel_h + rel_w  # (b*heads, h*w, k_h, k_w)
-            out = F.scaled_dot_product_attention(
-                q.view(b, self.num_heads, h * w, -1),
-                k.view(b, self.num_heads, h * w, -1),
-                v.view(b, self.num_heads, h * w, -1),
-                attn_mask=attn_bias.view(b, self.num_heads, h * w, h * w),
-            )
+            attn_bias = (rel_h + rel_w).view(b, self.num_heads, h * w, h * w)
+            q_bnsd = q.view(b, self.num_heads, h * w, -1)
+            k_bnsd = k.view(b, self.num_heads, h * w, -1)
+            v_bnsd = v.view(b, self.num_heads, h * w, -1)
+            if (
+                q_bnsd.device.type == "npu"
+                and q_bnsd.dtype in (torch.bfloat16, torch.float16)
+                and hasattr(torch, "npu")
+            ):
+                import torch_npu
+
+                out = torch_npu.npu_prompt_flash_attention(
+                    q_bnsd,
+                    k_bnsd,
+                    v_bnsd,
+                    num_heads=self.num_heads,
+                    input_layout="BNSD",
+                    pse_shift=attn_bias,
+                    scale_value=self.scale,
+                )
+            else:
+                out = F.scaled_dot_product_attention(
+                    q_bnsd,
+                    k_bnsd,
+                    v_bnsd,
+                    attn_mask=attn_bias,
+                )
         else:
             out = F.scaled_dot_product_attention(
                 q.view(b, self.num_heads, h * w, -1),
@@ -489,7 +509,21 @@ class ClipAttention(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         bsz, seqlen, _ = x.shape
-        qkv = self.qkv_proj(x).view(bsz, seqlen, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
+        qkv_proj = self.qkv_proj(x)
+        if x.device.type == "npu" and x.dtype in (torch.bfloat16, torch.float16) and hasattr(torch, "npu"):
+            import torch_npu
+
+            q, k, v = qkv_proj.chunk(3, dim=-1)
+            out = torch_npu.npu_fusion_attention(
+                q.contiguous(),
+                k.contiguous(),
+                v.contiguous(),
+                head_num=self.num_heads,
+                input_layout="BSH",
+                scale=self.head_dim**-0.5,
+            )[0]
+            return self.out_proj(out)
+        qkv = qkv_proj.view(bsz, seqlen, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
         out = F.scaled_dot_product_attention(q, k, v)
         return self.out_proj(out.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1))
