@@ -25,7 +25,23 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "num_pool_blocks",
+        "num_tail_slots",
+        "tail_capacity",
+        "pool_block_size",
+        "block_table_width",
+        "raw_k_stride_row",
+        "gate_stride_row",
+        "pool_stride_block",
+        "pool_stride_slot",
+        "tail_stride_slot",
+        "tail_stride_kind",
+        "tail_stride_row",
+        "block_table_stride_row",
+    ]
+)
 def _update_compact_kpool_kernel(
     raw_k_ptr,
     gate_ptr,
@@ -66,215 +82,159 @@ def _update_compact_kpool_kernel(
 ):
     """Update one request's compact tail and all completed pools."""
     request_idx = tl.program_id(0)
+    tail_id = tl.load(tail_ids_ptr + request_idx * tail_ids_stride).to(tl.int64)
+    if (tail_id <= 0) | (tail_id >= num_tail_slots):
+        return
+
     dim_offsets = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
     dim_mask = dim_offsets < HEAD_DIM
     query_start = request_idx * QUERY_LEN
 
-    tail_id = tl.load(tail_ids_ptr + request_idx * tail_ids_stride).to(tl.int64)
-    request_active = (tail_id > 0) & (tail_id < num_tail_slots)
-    safe_tail_id = tl.minimum(tl.maximum(tail_id, 0), num_tail_slots - 1)
-    first_position = tl.load(
-        positions_ptr + query_start * positions_stride,
-        mask=request_active,
-        other=-1,
-    ).to(tl.int64)
+    first_position = tl.load(positions_ptr + query_start * positions_stride).to(tl.int64)
     first_completion_offset = (RATE - 1 - first_position % RATE) % RATE
     # One request may complete several pools (e.g. an 8-row DFlash2 verify
     # with rate 4). Read every pool from the original tail before updating it.
     for pool_idx in tl.static_range((QUERY_LEN + RATE - 1) // RATE):
         completion_offset = first_completion_offset + pool_idx * RATE
-        expected_completion_position = first_position + completion_offset
-        completion_row = query_start + completion_offset
-        has_completion = request_active & (completion_offset < QUERY_LEN)
-        completion_position = tl.load(
-            positions_ptr + completion_row * positions_stride,
-            mask=has_completion,
-            other=-1,
-        ).to(tl.int64)
-        pool_complete = (
-            has_completion
-            & (completion_position == expected_completion_position)
-            & (completion_position >= RATE - 1)
-            & ((completion_position + 1) % RATE == 0)
-        )
+        if completion_offset < QUERY_LEN:
+            expected_completion_position = first_position + completion_offset
+            completion_row = query_start + completion_offset
+            completion_position = tl.load(positions_ptr + completion_row * positions_stride).to(tl.int64)
+            pool_complete = (
+                (completion_position == expected_completion_position)
+                & (completion_position >= RATE - 1)
+                & ((completion_position + 1) % RATE == 0)
+            )
+            if pool_complete:
+                pool_id = completion_position // RATE
+                logical_block = pool_id // pool_block_size
+                if logical_block < block_table_width:
+                    physical_block = tl.load(
+                        block_table_ptr + request_idx * block_table_stride_row + logical_block * block_table_stride_col
+                    ).to(tl.int64)
+                    if (physical_block >= 0) & (physical_block < num_pool_blocks):
+                        logit_max = tl.full((BLOCK_D,), float("-inf"), dtype=tl.float32)
+                        denominator = tl.zeros((BLOCK_D,), dtype=tl.float32)
+                        for member_idx in range(RATE):
+                            member_position = completion_position - (RATE - 1 - member_idx)
+                            current_offset = member_position - first_position
+                            from_current = (current_offset >= 0) & (current_offset < QUERY_LEN)
+                            current_row = query_start + tl.minimum(tl.maximum(current_offset, 0), QUERY_LEN - 1)
+                            if from_current:
+                                current_position = tl.load(positions_ptr + current_row * positions_stride).to(tl.int64)
+                                from_current = current_position == member_position
+                            if from_current:
+                                current_valid = tl.load(valid_ptr + current_row * valid_stride).to(tl.int1)
+                                member_valid = (member_position >= 0) & current_valid
+                                member_gate = tl.load(
+                                    gate_ptr + current_row * gate_stride_row + dim_offsets * gate_stride_dim,
+                                    mask=member_valid & dim_mask,
+                                    other=float("-inf"),
+                                ).to(tl.float32)
+                            else:
+                                tail_row = tl.maximum(member_position, 0) % tail_capacity
+                                tail_gate_base = (
+                                    tail_id * tail_stride_slot + tail_stride_kind + tail_row * tail_stride_row
+                                )
+                                old_marker = tl.load(tail_cache_ptr + tail_gate_base).to(tl.float32)
+                                member_valid = (member_position >= 0) & (old_marker != float("-inf"))
+                                member_gate = tl.load(
+                                    tail_cache_ptr + tail_gate_base + dim_offsets * tail_stride_dim,
+                                    mask=member_valid & dim_mask,
+                                    other=float("-inf"),
+                                ).to(tl.float32)
+                            pool_complete = pool_complete & member_valid
+                            ape = tl.load(
+                                ape_ptr + member_idx * ape_stride_member + dim_offsets * ape_stride_dim,
+                                mask=dim_mask,
+                                other=0.0,
+                            ).to(tl.float32)
+                            logit = member_gate + ape
+                            next_max = tl.maximum(logit_max, logit)
+                            rescale = tl.where(logit_max == float("-inf"), 0.0, tl.exp(logit_max - next_max))
+                            contribution = tl.where(logit == float("-inf"), 0.0, tl.exp(logit - next_max))
+                            denominator = denominator * rescale + contribution
+                            logit_max = next_max
 
-        logit_max = tl.full((BLOCK_D,), float("-inf"), dtype=tl.float32)
-        denominator = tl.zeros((BLOCK_D,), dtype=tl.float32)
-        for member_idx in tl.static_range(RATE):
-            member_position = completion_position - (RATE - 1 - member_idx)
-            current_offset = member_position - first_position
-            safe_current_offset = tl.minimum(tl.maximum(current_offset, 0), QUERY_LEN - 1)
-            current_row = query_start + safe_current_offset
-            current_position = tl.load(
-                positions_ptr + current_row * positions_stride,
-                mask=pool_complete,
-                other=-1,
-            ).to(tl.int64)
-            from_current = (
-                pool_complete
-                & (current_offset >= 0)
-                & (current_offset < QUERY_LEN)
-                & (current_position == member_position)
-            )
-            current_valid = tl.load(
-                valid_ptr + current_row * valid_stride,
-                mask=from_current,
-                other=0,
-            ).to(tl.int1)
-            member_valid = pool_complete & (member_position >= 0) & ((~from_current) | current_valid)
-            tail_row = tl.maximum(member_position, 0) % tail_capacity
-            tail_gate_address = (
-                safe_tail_id * tail_stride_slot
-                + tail_stride_kind
-                + tail_row * tail_stride_row
-                + dim_offsets * tail_stride_dim
-            )
-            old_gate = tl.load(
-                tail_cache_ptr + tail_gate_address,
-                mask=member_valid & (~from_current) & dim_mask,
-                other=float("-inf"),
-            ).to(tl.float32)
-            old_marker = tl.load(
-                tail_cache_ptr + safe_tail_id * tail_stride_slot + tail_stride_kind + tail_row * tail_stride_row,
-                mask=pool_complete & (~from_current),
-                other=float("-inf"),
-            ).to(tl.float32)
-            current_gate = tl.load(
-                gate_ptr + current_row * gate_stride_row + dim_offsets * gate_stride_dim,
-                mask=member_valid & from_current & dim_mask,
-                other=float("-inf"),
-            ).to(tl.float32)
-            member_valid = member_valid & (from_current | (old_marker != float("-inf")))
-            member_gate = tl.where(from_current, current_gate, old_gate)
-            pool_complete = pool_complete & member_valid
-            ape = tl.load(
-                ape_ptr + member_idx * ape_stride_member + dim_offsets * ape_stride_dim,
-                mask=dim_mask,
-                other=0.0,
-            ).to(tl.float32)
-            logit = member_gate + ape
-            next_max = tl.maximum(logit_max, logit)
-            rescale = tl.where(logit_max == float("-inf"), 0.0, tl.exp(logit_max - next_max))
-            contribution = tl.where(logit == float("-inf"), 0.0, tl.exp(logit - next_max))
-            denominator = denominator * rescale + contribution
-            logit_max = next_max
+                        if pool_complete:
+                            safe_denominator = tl.where(denominator > 0.0, denominator, 1.0)
+                            numerator = tl.zeros((BLOCK_D,), dtype=tl.float32)
+                            for member_idx in range(RATE):
+                                member_position = completion_position - (RATE - 1 - member_idx)
+                                current_offset = member_position - first_position
+                                from_current = (current_offset >= 0) & (current_offset < QUERY_LEN)
+                                current_row = query_start + tl.minimum(tl.maximum(current_offset, 0), QUERY_LEN - 1)
+                                if from_current:
+                                    current_position = tl.load(positions_ptr + current_row * positions_stride).to(
+                                        tl.int64
+                                    )
+                                    from_current = current_position == member_position
+                                if from_current:
+                                    member_key = tl.load(
+                                        raw_k_ptr + current_row * raw_k_stride_row + dim_offsets * raw_k_stride_dim,
+                                        mask=dim_mask,
+                                        other=0.0,
+                                    ).to(tl.float32)
+                                    member_gate = tl.load(
+                                        gate_ptr + current_row * gate_stride_row + dim_offsets * gate_stride_dim,
+                                        mask=dim_mask,
+                                        other=float("-inf"),
+                                    ).to(tl.float32)
+                                else:
+                                    tail_row = tl.maximum(member_position, 0) % tail_capacity
+                                    tail_key_address = (
+                                        tail_id * tail_stride_slot
+                                        + tail_row * tail_stride_row
+                                        + dim_offsets * tail_stride_dim
+                                    )
+                                    member_key = tl.load(
+                                        tail_cache_ptr + tail_key_address,
+                                        mask=dim_mask,
+                                        other=0.0,
+                                    ).to(tl.float32)
+                                    member_gate = tl.load(
+                                        tail_cache_ptr + tail_key_address + tail_stride_kind,
+                                        mask=dim_mask,
+                                        other=float("-inf"),
+                                    ).to(tl.float32)
+                                ape = tl.load(
+                                    ape_ptr + member_idx * ape_stride_member + dim_offsets * ape_stride_dim,
+                                    mask=dim_mask,
+                                    other=0.0,
+                                ).to(tl.float32)
+                                normalized_weight = tl.exp(member_gate + ape - logit_max) / safe_denominator
+                                rounded_weight = normalized_weight.to(tl.bfloat16).to(tl.float32)
+                                rounded_product = (rounded_weight * member_key).to(tl.bfloat16).to(tl.float32)
+                                numerator += rounded_product
 
-        numerator = tl.zeros((BLOCK_D,), dtype=tl.float32)
-        for member_idx in tl.static_range(RATE):
-            member_position = completion_position - (RATE - 1 - member_idx)
-            current_offset = member_position - first_position
-            safe_current_offset = tl.minimum(tl.maximum(current_offset, 0), QUERY_LEN - 1)
-            current_row = query_start + safe_current_offset
-            current_position = tl.load(
-                positions_ptr + current_row * positions_stride,
-                mask=pool_complete,
-                other=-1,
-            ).to(tl.int64)
-            from_current = (
-                pool_complete
-                & (current_offset >= 0)
-                & (current_offset < QUERY_LEN)
-                & (current_position == member_position)
-            )
-            tail_row = tl.maximum(member_position, 0) % tail_capacity
-            tail_key_address = (
-                safe_tail_id * tail_stride_slot + tail_row * tail_stride_row + dim_offsets * tail_stride_dim
-            )
-            tail_gate_address = tail_key_address + tail_stride_kind
-            old_key = tl.load(
-                tail_cache_ptr + tail_key_address,
-                mask=pool_complete & (~from_current) & dim_mask,
-                other=0.0,
-            ).to(tl.float32)
-            old_gate = tl.load(
-                tail_cache_ptr + tail_gate_address,
-                mask=pool_complete & (~from_current) & dim_mask,
-                other=float("-inf"),
-            ).to(tl.float32)
-            current_key = tl.load(
-                raw_k_ptr + current_row * raw_k_stride_row + dim_offsets * raw_k_stride_dim,
-                mask=pool_complete & from_current & dim_mask,
-                other=0.0,
-            ).to(tl.float32)
-            current_gate = tl.load(
-                gate_ptr + current_row * gate_stride_row + dim_offsets * gate_stride_dim,
-                mask=pool_complete & from_current & dim_mask,
-                other=float("-inf"),
-            ).to(tl.float32)
-            member_key = tl.where(from_current, current_key, old_key)
-            member_gate = tl.where(from_current, current_gate, old_gate)
-            ape = tl.load(
-                ape_ptr + member_idx * ape_stride_member + dim_offsets * ape_stride_dim,
-                mask=dim_mask,
-                other=0.0,
-            ).to(tl.float32)
-            safe_denominator = tl.where(denominator > 0.0, denominator, 1.0)
-            normalized_weight = tl.where(
-                pool_complete,
-                tl.exp(member_gate + ape - logit_max) / safe_denominator,
-                0.0,
-            )
-            rounded_weight = normalized_weight.to(tl.bfloat16).to(tl.float32)
-            rounded_product = (rounded_weight * member_key).to(tl.bfloat16).to(tl.float32)
-            numerator += rounded_product
-
-        pool_id = tl.maximum(completion_position, 0) // RATE
-        logical_block = pool_id // pool_block_size
-        table_in_range = logical_block < block_table_width
-        safe_logical_block = tl.minimum(tl.maximum(logical_block, 0), block_table_width - 1)
-        physical_block = tl.load(
-            block_table_ptr + request_idx * block_table_stride_row + safe_logical_block * block_table_stride_col,
-            mask=pool_complete & table_in_range,
-            other=-1,
-        ).to(tl.int64)
-        physical_block_valid = (physical_block >= 0) & (physical_block < num_pool_blocks)
-        safe_physical_block = tl.minimum(tl.maximum(physical_block, 0), num_pool_blocks - 1)
-        pool_offset = pool_id % pool_block_size
-        pool_address = (
-            safe_physical_block * pool_stride_block + pool_offset * pool_stride_slot + dim_offsets * pool_stride_dim
-        )
-        tl.store(
-            pool_cache_ptr + pool_address,
-            numerator.to(tl.bfloat16),
-            mask=pool_complete & table_in_range & physical_block_valid & dim_mask,
-        )
+                            pool_offset = pool_id % pool_block_size
+                            pool_address = (
+                                physical_block * pool_stride_block
+                                + pool_offset * pool_stride_slot
+                                + dim_offsets * pool_stride_dim
+                            )
+                            tl.store(pool_cache_ptr + pool_address, numerator.to(tl.bfloat16), mask=dim_mask)
 
     # Compression reads are complete before the circular tail is updated.
     for query_offset in tl.static_range(QUERY_LEN):
         current_row = query_start + query_offset
-        current_position = tl.load(
-            positions_ptr + current_row * positions_stride,
-            mask=request_active,
-            other=-1,
-        ).to(tl.int64)
-        current_valid = tl.load(
-            valid_ptr + current_row * valid_stride,
-            mask=request_active,
-            other=0,
-        ).to(tl.int1)
-        write_tail = request_active & (current_position >= 0)
-        tail_row = tl.maximum(current_position, 0) % tail_capacity
-        tail_key_address = safe_tail_id * tail_stride_slot + tail_row * tail_stride_row + dim_offsets * tail_stride_dim
-        current_key = tl.load(
-            raw_k_ptr + current_row * raw_k_stride_row + dim_offsets * raw_k_stride_dim,
-            mask=write_tail & current_valid & dim_mask,
-            other=0.0,
-        )
-        current_gate = tl.load(
-            gate_ptr + current_row * gate_stride_row + dim_offsets * gate_stride_dim,
-            mask=write_tail & current_valid & dim_mask,
-            other=float("-inf"),
-        )
-        tl.store(
-            tail_cache_ptr + tail_key_address,
-            current_key,
-            mask=write_tail & dim_mask,
-        )
-        tl.store(
-            tail_cache_ptr + tail_key_address + tail_stride_kind,
-            current_gate,
-            mask=write_tail & dim_mask,
-        )
+        current_position = tl.load(positions_ptr + current_row * positions_stride).to(tl.int64)
+        if current_position >= 0:
+            current_valid = tl.load(valid_ptr + current_row * valid_stride).to(tl.int1)
+            tail_row = current_position % tail_capacity
+            tail_key_address = tail_id * tail_stride_slot + tail_row * tail_stride_row + dim_offsets * tail_stride_dim
+            current_key = tl.load(
+                raw_k_ptr + current_row * raw_k_stride_row + dim_offsets * raw_k_stride_dim,
+                mask=current_valid & dim_mask,
+                other=0.0,
+            )
+            current_gate = tl.load(
+                gate_ptr + current_row * gate_stride_row + dim_offsets * gate_stride_dim,
+                mask=current_valid & dim_mask,
+                other=float("-inf"),
+            )
+            tl.store(tail_cache_ptr + tail_key_address, current_key, mask=dim_mask)
+            tl.store(tail_cache_ptr + tail_key_address + tail_stride_kind, current_gate, mask=dim_mask)
 
 
 def update_compact_kpool(
