@@ -1111,16 +1111,13 @@ class Glm5NextIndexer(nn.Module):
             # Varlen batch (unequal prompts prefilled together): the engine
             # flattens the batch to [1, T, D]; scatter tokens to a padded
             # [num_seqs, max_q, ...] layout by the real sequence boundaries
-            # and mask the pad rows; the top-k rows are gathered back to the
-            # flat [T, ...] order below.
-            starts_t = torch.tensor(list(accumulate(q_lens, initial=0))[:-1], device=qr.device, dtype=torch.int64)
-            lens_t = torch.tensor(q_lens, device=qr.device, dtype=torch.int64)
-            q_offsets = torch.arange(max_q, device=qr.device, dtype=torch.int64)
-            src = starts_t[:, None] + q_offsets[None, :]
-            valid = q_offsets[None, :] < lens_t[:, None]
-            src_flat = src.clamp(max=num_tokens - 1).reshape(-1)
+            # and mask the pad rows; the top-k rows are gathered back via the
+            # precomputed gather index (avoiding per-layer H2D copies, dead
+            # hidden_states scatter, and boolean-mask NonZero syncs).
+            src_flat, valid, back_flat = self._varlen_index_plan(q_lens, num_tokens, max_q, qr.device)
             qr_bsd = qr.index_select(0, src_flat).view(num_seqs, max_q, -1)
-            hidden_bsd = hidden_states.reshape(num_tokens, -1).index_select(0, src_flat).view(num_seqs, max_q, -1)
+            # projected_weights is always supplied below so select_topk never reads hidden_bsd.
+            hidden_bsd = hidden_states
             mask_bsd = attention_mask.reshape(-1).index_select(0, src_flat).view(num_seqs, max_q) & valid
             positions_bsd = positions.reshape(-1).index_select(0, src_flat).view(num_seqs, max_q)
             weights_bsd = weights.reshape(num_tokens, self.n_heads).index_select(0, src_flat).view(num_seqs, max_q, -1)
@@ -1164,8 +1161,51 @@ class Glm5NextIndexer(nn.Module):
             is_varlen=is_varlen,
         )
         if is_varlen:
-            topk_indices = topk_indices[valid]
+            topk_indices = topk_indices.reshape(num_seqs * max_q, -1).index_select(0, back_flat)
         return topk_indices.reshape(num_tokens, 1, -1).to(torch.int32)
+
+    @staticmethod
+    def _varlen_index_plan(
+        q_lens: Sequence[int],
+        num_tokens: int,
+        max_q: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Build or reuse per-step varlen pad/unpad gather indices across all indexer layers."""
+        key_lens = tuple(int(length) for length in q_lens)
+        num_seqs = len(key_lens)
+
+        def _build() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            starts = list(accumulate(key_lens, initial=0))[:-1]
+            last_tok = num_tokens - 1
+            src_list: list[int] = []
+            valid_list: list[bool] = []
+            back_list: list[int] = []
+            for seq_idx, (start, length) in enumerate(zip(starts, key_lens)):
+                row_base = seq_idx * max_q
+                for offset in range(max_q):
+                    src_idx = start + offset
+                    src_list.append(src_idx if src_idx < last_tok else last_tok)
+                    if offset < length:
+                        valid_list.append(True)
+                        back_list.append(row_base + offset)
+                    else:
+                        valid_list.append(False)
+            src_flat = torch.tensor(src_list, device=device, dtype=torch.int64)
+            valid = torch.tensor(valid_list, device=device, dtype=torch.bool).view(num_seqs, max_q)
+            back_flat = torch.tensor(back_list, device=device, dtype=torch.int64)
+            return src_flat, valid, back_flat
+
+        ctx = get_forward_context_or_none()
+        if ctx is None:
+            return _build()
+        cache_key = ("KPOOL_VARLEN_INDEX_PLAN", key_lens, max_q, str(device))
+        cached = ctx.layer_shared_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        plan = _build()
+        ctx.layer_shared_cache[cache_key] = plan
+        return plan
 
 
 # ---------------------------------------------------------------------------
