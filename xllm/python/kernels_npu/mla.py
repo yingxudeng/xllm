@@ -171,13 +171,25 @@ def _write_mla_kv_cache(
         )
         return
 
-    k_latent_raw, k_rope_raw = kv.split([kv_lora_rank, qk_rope_head_dim], dim=-1)
-    k_latent = rms_norm(k_latent_raw, kv_norm_weight, kv_norm_epsilon).view(num_tokens, 1, kv_lora_rank)
-    k_pe = torch_npu.npu_interleave_rope(
-        k_rope_raw.view(num_tokens, 1, 1, qk_rope_head_dim),
+    fused_kv = _triton_mla_kv_norm_rope(
+        kv,
+        kv_norm_weight,
         rope_cos,
         rope_sin,
-    ).view(num_tokens, 1, qk_rope_head_dim)
+        kv_lora_rank,
+        qk_rope_head_dim,
+        kv_norm_epsilon,
+    )
+    if fused_kv is not None:
+        k_latent, k_pe = fused_kv
+    else:
+        k_latent_raw, k_rope_raw = kv.split([kv_lora_rank, qk_rope_head_dim], dim=-1)
+        k_latent = rms_norm(k_latent_raw, kv_norm_weight, kv_norm_epsilon).view(num_tokens, 1, kv_lora_rank)
+        k_pe = torch_npu.npu_interleave_rope(
+            k_rope_raw.view(num_tokens, 1, 1, qk_rope_head_dim),
+            rope_cos,
+            rope_sin,
+        ).view(num_tokens, 1, qk_rope_head_dim)
     reshape_paged_cache(
         slot_mapping,
         k_latent,
@@ -370,8 +382,12 @@ def deepseek_mla_preprocess_decode_dynamic(
         q_c_int8, q_c_scale = rms_norm_dynamic_quant(q_a, q_norm_weight, q_norm_epsilon)
         q_c = q_c_int8
     else:
-        q_c = rms_norm(q_a, q_norm_weight, q_norm_epsilon)
-        q_c_int8, q_c_scale = dynamic_quant(q_c)
+        fused_qa = _triton_mla_qa_norm_quant(qkv_a, q_norm_weight, kv_dim, q_lora_rank, q_norm_epsilon)
+        if fused_qa is not None:
+            q_c, q_c_int8, q_c_scale = fused_qa
+        else:
+            q_c = rms_norm(q_a, q_norm_weight, q_norm_epsilon)
+            q_c_int8, q_c_scale = dynamic_quant(q_c)
     if q_output is None:
         q = quant_matmul(
             q_c_int8,
@@ -422,6 +438,58 @@ def deepseek_mla_preprocess_decode_dynamic(
         slot_mapping_int64,
     )
     return q_c, q_c_scale, q_latent, q_pe
+
+
+_TRITON_MLA_KV_NORM_ROPE: object = None
+_TRITON_MLA_QA_NORM_QUANT: object = None
+_TRITON_MLA_PREPROCESS_LOADED = False
+
+
+def _load_triton_mla_preprocess() -> None:
+    global _TRITON_MLA_KV_NORM_ROPE, _TRITON_MLA_QA_NORM_QUANT, _TRITON_MLA_PREPROCESS_LOADED
+    if not _TRITON_MLA_PREPROCESS_LOADED:
+        try:
+            from xllm.python.kernels_npu.triton.mla_preprocess import (
+                triton_mla_kv_norm_interleave_rope,
+                triton_mla_qa_rmsnorm_dynamic_quant,
+            )
+
+            _TRITON_MLA_KV_NORM_ROPE = triton_mla_kv_norm_interleave_rope
+            _TRITON_MLA_QA_NORM_QUANT = triton_mla_qa_rmsnorm_dynamic_quant
+        except Exception:
+            _TRITON_MLA_KV_NORM_ROPE = None
+            _TRITON_MLA_QA_NORM_QUANT = None
+        _TRITON_MLA_PREPROCESS_LOADED = True
+
+
+def _triton_mla_kv_norm_rope(
+    kv: torch.Tensor,
+    kv_norm_weight: torch.Tensor,
+    rope_cos: torch.Tensor,
+    rope_sin: torch.Tensor,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    kv_norm_epsilon: float,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    _load_triton_mla_preprocess()
+    fn = _TRITON_MLA_KV_NORM_ROPE
+    return (
+        fn(kv, kv_norm_weight, rope_cos, rope_sin, kv_lora_rank, qk_rope_head_dim, kv_norm_epsilon)
+        if callable(fn)
+        else None
+    )
+
+
+def _triton_mla_qa_norm_quant(
+    qkv_a: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    kv_dim: int,
+    q_lora_rank: int,
+    q_norm_epsilon: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    _load_triton_mla_preprocess()
+    fn = _TRITON_MLA_QA_NORM_QUANT
+    return fn(qkv_a, q_norm_weight, kv_dim, q_lora_rank, q_norm_epsilon) if callable(fn) else None
 
 
 __all__ = [
