@@ -428,28 +428,48 @@ def grouped_moe_bf16(
         output_dtype=hidden_states.dtype,
     )
     clamp_swiglu = 0.0 < swiglu_limit < 1_000_000.0
+    fused_probs: torch.Tensor | None = None
+    fused_sorted_indices: torch.Tensor | None = None
     if router_weight_before_down or clamp_swiglu:
-        if clamp_swiglu:
-            activated = torch_npu.npu_clipped_swiglu(
-                gate_up.float(),
-                dim=-1,
-                alpha=1.0,
-                limit=swiglu_limit,
-                bias=0.0,
-                interleaved=False,
-            )
+        from .triton.grouped_moe_bf16_ops import (
+            fused_grouped_moe_post_down_mask_cast,
+            fused_grouped_moe_pre_down,
+        )
+
+        fused_pre = fused_grouped_moe_pre_down(
+            gate_up,
+            topk_ids,
+            topk_weights,
+            expanded_row_idx,
+            active_expert_range[0],
+            active_expert_range[1],
+            swiglu_limit,
+            router_weight_before_down,
+        )
+        if fused_pre is not None:
+            activated, fused_probs, fused_sorted_indices = fused_pre
         else:
-            gate, up = gate_up.chunk(2, dim=-1)
-            activated = torch.nn.functional.silu(gate.float()) * up.float()
-        if router_weight_before_down:
-            local_expert_mask = (topk_ids >= active_expert_range[0]) & (topk_ids < active_expert_range[1])
-            packed_weights = torch.zeros_like(topk_weights.reshape(-1))
-            # Foreign routes may alias local rows; their zeros must not overwrite packed local tokens.
-            packed_weights.scatter_add_(
-                0, expanded_row_idx.abs().long(), (topk_weights * local_expert_mask).reshape(-1)
-            )
-            activated = activated * packed_weights.unsqueeze(-1)
-        activated = activated.to(hidden_states.dtype)
+            if clamp_swiglu:
+                activated = torch_npu.npu_clipped_swiglu(
+                    gate_up.float(),
+                    dim=-1,
+                    alpha=1.0,
+                    limit=swiglu_limit,
+                    bias=0.0,
+                    interleaved=False,
+                )
+            else:
+                gate, up = gate_up.chunk(2, dim=-1)
+                activated = torch.nn.functional.silu(gate.float()) * up.float()
+            if router_weight_before_down:
+                local_expert_mask = (topk_ids >= active_expert_range[0]) & (topk_ids < active_expert_range[1])
+                packed_weights = torch.zeros_like(topk_weights.reshape(-1))
+                # Foreign routes may alias local rows; their zeros must not overwrite packed local tokens.
+                packed_weights.scatter_add_(
+                    0, expanded_row_idx.abs().long(), (topk_weights * local_expert_mask).reshape(-1)
+                )
+                activated = activated * packed_weights.unsqueeze(-1)
+            activated = activated.to(hidden_states.dtype)
     else:
         from xllm.python import kernels as _kernels
 
@@ -467,10 +487,14 @@ def grouped_moe_bf16(
     )
     if router_weight_before_down:
         # Grouped GEMM leaves padding uninitialized; clear it before unpermute to avoid NaNs.
-        valid = torch.arange(expert_output.shape[0], device=expert_output.device) < group_list.sum()
-        expert_output = torch.where(valid.unsqueeze(-1), expert_output, 0).float()
-        probs = local_expert_mask.float()
-        sorted_indices = expanded_row_idx.abs()
+        fused_post = fused_grouped_moe_post_down_mask_cast(expert_output, group_list)
+        if fused_post is not None:
+            expert_output = fused_post
+        else:
+            valid = torch.arange(expert_output.shape[0], device=expert_output.device) < group_list.sum()
+            expert_output = torch.where(valid.unsqueeze(-1), expert_output, 0).float()
+        probs = fused_probs if fused_probs is not None else local_expert_mask.float()
+        sorted_indices = fused_sorted_indices if fused_sorted_indices is not None else expanded_row_idx.abs()
     elif start_expert_id == 0 and num_experts_per_rank == num_total_experts:
         # The rank owns every expert, so no route is foreign: the local mask is
         # all ones and routing marks no row with a negative index. Skipping the
