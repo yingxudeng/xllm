@@ -1822,6 +1822,26 @@ class Glm5NextMoE(nn.Module):
         cfg = self.cfg
         hidden_states = hidden_states.view(-1, cfg.hidden_size)
         router_logits = F.linear(hidden_states.float(), self.gate.weight.float())
+        if (
+            router_logits.device.type in ("npu", "privateuseone")
+            and not router_logits.requires_grad
+            and not self.e_score_correction_bias.requires_grad
+            and cfg.norm_topk_prob
+            and cfg.n_group > 0
+            and cfg.n_routed_experts % cfg.n_group == 0
+            and (cfg.n_routed_experts // cfg.n_group) >= 2
+            and cfg.n_routed_experts <= 1024
+        ):
+            topk_weights, topk_ids = kernels.moe_gate_routing(
+                router_logits,
+                self.e_score_correction_bias,
+                cfg.num_experts_per_tok,
+                cfg.topk_group,
+                cfg.n_group,
+                True,
+                routed_scaling_factor=float(cfg.routed_scaling_factor),
+            )
+            return router_logits, topk_weights, topk_ids.to(torch.int64)
         scores = router_logits.sigmoid()
         scores_for_choice = scores + self.e_score_correction_bias
         group_scores = (
