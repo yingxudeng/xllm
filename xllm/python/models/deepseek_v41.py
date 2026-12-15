@@ -437,6 +437,7 @@ class DeepseekV41Attention(Attention):
             else None
         )
         self._csa2_ctx: Csa2LayerContext | None = None
+        self._o_a_bmm_weight_prepared = False
 
     def process_weights_after_loading(self) -> None:
         if self.quant_mode == V41_QUANT_ASCEND:
@@ -444,6 +445,10 @@ class DeepseekV41Attention(Attention):
                 module.process_weights_after_loading()
             if self.indexer is not None:
                 self.indexer.process_weights_after_loading()
+        if not self._o_a_bmm_weight_prepared and self.o_a_proj.weight.device.type in ("npu", "privateuseone"):
+            wo_a = self.o_a_proj.weight.data.view(self.n_local_groups, self.o_lora_rank, -1)
+            self.o_a_proj.weight.data = wo_a.transpose(1, 2).contiguous()
+            self._o_a_bmm_weight_prepared = True
 
     def forward(
         self,
@@ -476,8 +481,24 @@ class DeepseekV41Attention(Attention):
         attn_out = execute_csa2(q, kv, self)
         attn_out = apply_interleaved_rope(attn_out, positions, cos_sin_cache, inverse=True)
         out = attn_out.view(num_tokens, self.n_local_groups, -1)
-        wo_a = self.o_a_proj.weight.view(self.n_local_groups, self.o_lora_rank, -1)
-        o_low = torch.einsum("tgd,grd->tgr", out, wo_a)
+        if self._o_a_bmm_weight_prepared:
+            if num_tokens == 0:
+                o_low = out.new_empty((0, self.n_local_groups, self.o_lora_rank))
+            elif self.n_local_groups == 1 or num_tokens == 1:
+                o_low = torch.bmm(out.transpose(0, 1), self.o_a_proj.weight).transpose(0, 1)
+            else:
+                import torch_npu
+
+                o_low = torch_npu.npu_transpose_batchmatmul(
+                    out,
+                    self.o_a_proj.weight,
+                    perm_x1=[1, 0, 2],
+                    perm_x2=[0, 1, 2],
+                    perm_y=[1, 0, 2],
+                )
+        else:
+            wo_a = self.o_a_proj.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+            o_low = torch.einsum("tgd,grd->tgr", out, wo_a)
         o = self.o_b_proj(o_low.reshape(num_tokens, -1))
         if self.cfg.tp_size > 1 and self.quant_mode != V41_QUANT_ASCEND:
             _distributed.tp_all_reduce(o)
