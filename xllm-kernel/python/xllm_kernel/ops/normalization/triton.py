@@ -56,36 +56,46 @@ if current_platform.is_npu():
         contract=WAN_GATED_RESIDUAL_CONTRACT,
     )(wan_gated_residual)
 
-    @triton.jit
+    _PERSISTENT_NUM_PROGRAMS = 48
+
+    @triton.jit(do_not_specialize=["tokens"])
     def _squares_kernel(
         hidden: tl.tensor,
         squares: tl.tensor,
+        tokens: tl.tensor,
         width: tl.constexpr,
         block_size: tl.constexpr,
+        num_programs: tl.constexpr,
     ) -> None:
-        token = tl.program_id(0)
+        pid = tl.program_id(0)
         column = tl.arange(0, block_size)
         valid = column < width
-        values = tl.load(hidden + token * width + column, valid, 0).to(tl.float32)
-        tl.store(squares + token * width + column, values * values, valid)
+        for token_idx in range(pid, tokens, num_programs):
+            token = token_idx.to(tl.int64)
+            values = tl.load(hidden + token * width + column, valid, 0).to(tl.float32)
+            tl.store(squares + token * width + column, values * values, valid)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["tokens"])
     def _normalize_kernel(
         hidden: tl.tensor,
         weight: tl.tensor,
         inverse_rms: tl.tensor,
         output: tl.tensor,
+        tokens: tl.tensor,
         width: tl.constexpr,
         block_size: tl.constexpr,
+        num_programs: tl.constexpr,
     ) -> None:
-        token = tl.program_id(0)
+        pid = tl.program_id(0)
         column = tl.arange(0, block_size)
         valid = column < width
-        values = tl.load(hidden + token * width + column, valid, 0).to(tl.float32)
         weights = tl.load(weight + column, valid, 0).to(tl.float32)
-        normalized = values * tl.load(inverse_rms + token)
-        weighted = (normalized * weights).to(tl.bfloat16, fp_downcast_rounding="rtne")
-        tl.store(output + token * width + column, weighted, valid)
+        for token_idx in range(pid, tokens, num_programs):
+            token = token_idx.to(tl.int64)
+            values = tl.load(hidden + token * width + column, valid, 0).to(tl.float32)
+            normalized = values * tl.load(inverse_rms + token)
+            weighted = (normalized * weights).to(tl.bfloat16, fp_downcast_rounding="rtne")
+            tl.store(output + token * width + column, weighted, valid)
 
     @register_kernel(
         name="npu.triton.wan_rms_norm",
@@ -122,16 +132,28 @@ if current_platform.is_npu():
 
         squares = torch.empty_like(hidden, dtype=torch.float32)
         block_size = triton.next_power_of_2(width)
-        _squares_kernel[(tokens,)](hidden, squares, width, block_size, num_warps=8, enable_fp_fusion=False)
+        grid = (min(_PERSISTENT_NUM_PROGRAMS, tokens),)
+        _squares_kernel[grid](
+            hidden, squares, tokens, width, block_size, _PERSISTENT_NUM_PROGRAMS, num_warps=8, enable_fp_fusion=False
+        )
         inverse_rms = torch.rsqrt(squares.mean(dim=-1, keepdim=True) + eps)
         del squares
         output = torch.empty_like(hidden)
-        _normalize_kernel[(tokens,)](
-            hidden, weight, inverse_rms, output, width, block_size, num_warps=8, enable_fp_fusion=False
+        _normalize_kernel[grid](
+            hidden,
+            weight,
+            inverse_rms,
+            output,
+            tokens,
+            width,
+            block_size,
+            _PERSISTENT_NUM_PROGRAMS,
+            num_warps=8,
+            enable_fp_fusion=False,
         )
         return output
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["tokens", "hidden_stride", "gate_stride", "branch_stride"])
     def _residual_kernel(
         hidden: tl.tensor,
         output: tl.tensor,
@@ -139,26 +161,30 @@ if current_platform.is_npu():
         indices: tl.tensor,
         gate: tl.tensor,
         branch: tl.tensor,
+        tokens: tl.tensor,
         hidden_stride: tl.tensor,
         gate_stride: tl.tensor,
         branch_stride: tl.tensor,
         width: tl.constexpr,
         block_size: tl.constexpr,
+        num_programs: tl.constexpr,
     ) -> None:
-        token = tl.program_id(0).to(tl.int64)
+        pid = tl.program_id(0)
         column = tl.arange(0, block_size)
         valid = column < width
-        values = tl.load(hidden + token * hidden_stride + column, valid, 0).to(tl.float32)
-        if gate is not None:
-            index = tl.load(indices + token)
-            gates = tl.load(gate + index * gate_stride + column, valid, 0).to(tl.float32)
-            branches = tl.load(branch + token * branch_stride + column, valid, 0).to(tl.float32)
-            values = round_to_bf16(values + round_to_bf16(gates * branches))
-            tl.store(output + token * width + column, values, valid)
-        if squares is not None:
-            tl.store(squares + token * width + column, values * values, valid)
+        for token_idx in range(pid, tokens, num_programs):
+            token = token_idx.to(tl.int64)
+            values = tl.load(hidden + token * hidden_stride + column, valid, 0).to(tl.float32)
+            if gate is not None:
+                index = tl.load(indices + token).to(tl.int64)
+                gates = tl.load(gate + index * gate_stride + column, valid, 0).to(tl.float32)
+                branches = tl.load(branch + token * branch_stride + column, valid, 0).to(tl.float32)
+                values = round_to_bf16(values + round_to_bf16(gates * branches))
+                tl.store(output + token * width + column, values, valid)
+            if squares is not None:
+                tl.store(squares + token * width + column, values * values, valid)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=["tokens", "hidden_stride", "shift_stride", "scale_stride"])
     def _adaln_kernel(
         hidden: tl.tensor,
         output: tl.tensor,
@@ -167,23 +193,27 @@ if current_platform.is_npu():
         scale: tl.tensor,
         weight: tl.tensor,
         inverse_rms: tl.tensor,
+        tokens: tl.tensor,
         hidden_stride: tl.tensor,
         shift_stride: tl.tensor,
         scale_stride: tl.tensor,
         width: tl.constexpr,
         block_size: tl.constexpr,
+        num_programs: tl.constexpr,
     ) -> None:
-        token = tl.program_id(0).to(tl.int64)
+        pid = tl.program_id(0)
         column = tl.arange(0, block_size)
         valid = column < width
-        index = tl.load(indices + token)
-        values = tl.load(hidden + token * hidden_stride + column, valid, 0).to(tl.float32)
         weights = tl.load(weight + column, valid, 0).to(tl.float32)
-        shifts = tl.load(shift + index * shift_stride + column, valid, 0).to(tl.float32)
-        scales = tl.load(scale + index * scale_stride + column, valid, 0).to(tl.float32)
-        normalized = round_to_bf16((values * tl.load(inverse_rms + token)) * weights)
-        result = round_to_bf16(normalized * round_to_bf16(1.0 + scales)) + shifts
-        tl.store(output + token * width + column, result, valid)
+        for token_idx in range(pid, tokens, num_programs):
+            token = token_idx.to(tl.int64)
+            index = tl.load(indices + token).to(tl.int64)
+            values = tl.load(hidden + token * hidden_stride + column, valid, 0).to(tl.float32)
+            shifts = tl.load(shift + index * shift_stride + column, valid, 0).to(tl.float32)
+            scales = tl.load(scale + index * scale_stride + column, valid, 0).to(tl.float32)
+            normalized = round_to_bf16((values * tl.load(inverse_rms + token)) * weights)
+            result = round_to_bf16(normalized * round_to_bf16(1.0 + scales)) + shifts
+            tl.store(output + token * width + column, result, valid)
 
     def _validate_indexed_inputs(
         hidden: torch.Tensor,
@@ -234,18 +264,20 @@ if current_platform.is_npu():
     ) -> torch.Tensor:
         _, tokens, width = hidden.shape
         residual = hidden.new_empty(hidden.shape) if gate is not None else hidden
-        _residual_kernel[(tokens,)](
+        _residual_kernel[(min(_PERSISTENT_NUM_PROGRAMS, tokens),)](
             hidden,
             residual,
             squares,
             indices,
             gate,
             branch,
+            tokens,
             hidden.stride(1),
             gate.stride(0) if gate is not None else 0,
             branch.stride(1) if branch is not None else 0,
             width,
             triton.next_power_of_2(width),
+            _PERSISTENT_NUM_PROGRAMS,
             num_warps=8,
             enable_fp_fusion=False,
         )
@@ -301,7 +333,7 @@ if current_platform.is_npu():
         # Keep eager FP32 add and rsqrt. Triton's rsqrt can round differently at BF16 ties.
         inverse_rms = means.add_(eps).rsqrt_()
         modulated = residual.new_empty(residual.shape)
-        _adaln_kernel[(tokens,)](
+        _adaln_kernel[(min(_PERSISTENT_NUM_PROGRAMS, tokens),)](
             residual,
             modulated,
             indices,
@@ -309,11 +341,13 @@ if current_platform.is_npu():
             scale,
             weight,
             inverse_rms,
+            tokens,
             residual.stride(1),
             shift.stride(0),
             scale.stride(0),
             width,
             triton.next_power_of_2(width),
+            _PERSISTENT_NUM_PROGRAMS,
             num_warps=8,
             enable_fp_fusion=False,
         )
