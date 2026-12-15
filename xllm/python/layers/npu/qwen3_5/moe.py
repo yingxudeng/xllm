@@ -146,9 +146,13 @@ class _NpuQwen3_5Experts(nn.Module):
         token_capacity = active_token_mask.shape[0]
         if self.tp_rank == 0:
             topk_weights, topk_ids = self._route(self.gate(hidden_states))
-            owner_input = _pad_token_rows(hidden_states, token_capacity)
-            topk_weights = _pad_token_rows(topk_weights.to(torch.float32), token_capacity)
-            topk_ids = _pad_token_rows(topk_ids.to(torch.int32), token_capacity)
+            fused_inputs = _megamoe_pad_owner_inputs(hidden_states, topk_weights, topk_ids, token_capacity)
+            if fused_inputs is not None:
+                owner_input, topk_weights, topk_ids = fused_inputs
+            else:
+                owner_input = _pad_token_rows(hidden_states, token_capacity)
+                topk_weights = _pad_token_rows(topk_weights.to(torch.float32), token_capacity)
+                topk_ids = _pad_token_rows(topk_ids.to(torch.int32), token_capacity)
         else:
             owner_input = metadata.dummy_input
             topk_weights = metadata.dummy_topk_weights
@@ -209,3 +213,26 @@ class NpuQwen3_5SparseMoEBlock(Qwen3_5SparseMoEBlockBase):
 
     def _pack_down(self, down: torch.Tensor) -> torch.Tensor:
         return down.transpose(1, 2).contiguous()
+
+
+_TRITON_MEGAMOE_PAD: object = None
+_TRITON_MEGAMOE_PAD_LOADED = False
+
+
+def _megamoe_pad_owner_inputs(
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    token_capacity: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    global _TRITON_MEGAMOE_PAD, _TRITON_MEGAMOE_PAD_LOADED
+    if not _TRITON_MEGAMOE_PAD_LOADED:
+        try:
+            from xllm.python.kernels_npu.triton.megamoe_pad import triton_megamoe_pad_owner_inputs
+
+            _TRITON_MEGAMOE_PAD = triton_megamoe_pad_owner_inputs
+        except Exception:
+            _TRITON_MEGAMOE_PAD = None
+        _TRITON_MEGAMOE_PAD_LOADED = True
+    fn = _TRITON_MEGAMOE_PAD
+    return fn(hidden_states, topk_weights, topk_ids, token_capacity) if callable(fn) else None
