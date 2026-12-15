@@ -38,6 +38,7 @@ class DenseDcpMetadataBuilder:
         self._dcp_size = dcp_size
         self._dcp_rank = dcp_rank
         self._kv_layout: KVShardLayout | None = None
+        self._persistent_cache: dict[int, dict[str, object]] = {}
 
     def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
         page_sizes = {int(cache.key.shape[1]) for cache in layer_caches if cache.key is not None}
@@ -106,15 +107,57 @@ class DenseDcpMetadataBuilder:
             raise RuntimeError("Dense DCP metadata capacity does not match the execution batch")
         if target.dtype != source.dtype or target.device != source.device:
             raise RuntimeError("Dense DCP local slot dtype or device changed after graph allocation")
-        target[: input_batch.num_tokens].copy_(source)
-        target[input_batch.num_tokens :].fill_(-1)
-        padding = target.numel() - input_batch.num_tokens
+        num_tokens = input_batch.num_tokens
+        capacity = target.numel()
+        padding = capacity - num_tokens
+        cache_key = id(persistent_metadata)
+        empty_dst = persistent_metadata.empty_kv_shards
+        state = self._persistent_cache.get(cache_key)
+        if (
+            state is None
+            or state["target_ptr"] != target.data_ptr()
+            or state["empty_ptr"] != empty_dst.data_ptr()
+            or state["capacity"] != capacity
+        ):
+            use_pinned = empty_dst.device.type in ("npu", "privateuseone", "cuda")
+            host_ring = (
+                [torch.empty((capacity, 1), dtype=torch.bool, pin_memory=True) for _ in range(2)]
+                if use_pinned
+                else [torch.empty((capacity, 1), dtype=torch.bool)]
+            )
+            state = {
+                "target_ptr": target.data_ptr(),
+                "empty_ptr": empty_dst.data_ptr(),
+                "capacity": capacity,
+                "prev_num_tokens": capacity,
+                "prev_empty_flags": None,
+                "host_ring": host_ring,
+                "ring_idx": 0,
+            }
+            self._persistent_cache[cache_key] = state
+
+        target[:num_tokens].copy_(source)
+        prev_num_tokens = int(state["prev_num_tokens"])  # type: ignore[arg-type]
+        if num_tokens < prev_num_tokens:
+            target[num_tokens:prev_num_tokens].fill_(-1)
+        state["prev_num_tokens"] = num_tokens
+
         persistent_metadata.local_kv_lengths[:] = local_lengths + [0] * (
             len(persistent_metadata.query_seq_ends) - len(local_lengths)
         )
-        persistent_metadata.empty_kv_shards.copy_(
-            torch.tensor(empty_rows + [True] * padding, dtype=torch.bool, device="cpu").view(-1, 1)
-        )
+        empty_flags = tuple(empty_rows) + (True,) * padding
+        if empty_flags != state["prev_empty_flags"]:
+            host_ring = state["host_ring"]  # type: ignore[assignment]
+            ring_idx = int(state["ring_idx"])  # type: ignore[arg-type]
+            host_buf = host_ring[ring_idx]
+            state["ring_idx"] = (ring_idx + 1) % len(host_ring)
+            host_view = host_buf.view(-1).numpy()
+            if num_tokens:
+                host_view[:num_tokens] = empty_rows
+            if padding:
+                host_view[num_tokens:] = True
+            empty_dst.copy_(host_buf, non_blocking=len(host_ring) > 1)
+            state["prev_empty_flags"] = empty_flags
         persistent_metadata.has_context = has_context
         persistent_metadata.has_local_context = any(local_lengths)
 
