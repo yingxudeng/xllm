@@ -862,10 +862,25 @@ class MiniMaxH3Denoiser(nn.Module):
         start = conditioning.local_start
         rows = conditioning.local_rows
         if not layout.text_audio_video_order:
+            video_proj = self.model.proj_in(video).to(text.dtype)
+            audio_proj = self.model.audio_proj_in(audio).to(text.dtype)
+            packed = _pack_local_modalities(
+                text,
+                layout.text_indices,
+                video_proj,
+                layout.video_indices,
+                audio_proj,
+                layout.audio_indices,
+                start,
+                rows,
+                conditioning.padded_rows,
+            )
+            if packed is not None:
+                return packed
             hidden = text.new_zeros((1, conditioning.padded_rows, text.size(-1)))
             hidden.index_copy_(1, layout.text_indices, text)
-            hidden.index_copy_(1, layout.video_indices, self.model.proj_in(video).to(hidden.dtype))
-            hidden.index_copy_(1, layout.audio_indices, self.model.audio_proj_in(audio).to(hidden.dtype))
+            hidden.index_copy_(1, layout.video_indices, video_proj)
+            hidden.index_copy_(1, layout.audio_indices, audio_proj)
             return hidden.narrow(1, start, rows)
 
         # T2VA modalities are contiguous and the input projections act on each row independently.
@@ -906,3 +921,35 @@ class MiniMaxH3Denoiser(nn.Module):
             self._tp.gather(video.index_select(1, layout.video_indices).contiguous()),
             self._tp.gather(audio.index_select(1, layout.audio_indices).contiguous()),
         )
+
+
+_TRITON_PACK_LOCAL_MODALITIES: object = None
+_TRITON_PACK_LOCAL_MODALITIES_LOADED = False
+
+
+def _pack_local_modalities(
+    text: torch.Tensor,
+    text_indices: torch.Tensor,
+    video: torch.Tensor,
+    video_indices: torch.Tensor,
+    audio: torch.Tensor,
+    audio_indices: torch.Tensor,
+    start: int,
+    rows: int,
+    padded_rows: int,
+) -> torch.Tensor | None:
+    global _TRITON_PACK_LOCAL_MODALITIES, _TRITON_PACK_LOCAL_MODALITIES_LOADED
+    if not _TRITON_PACK_LOCAL_MODALITIES_LOADED:
+        try:
+            from xllm.python.kernels_npu.triton.dit_pack_hidden import triton_pack_local_modalities
+
+            _TRITON_PACK_LOCAL_MODALITIES = triton_pack_local_modalities
+        except Exception:
+            _TRITON_PACK_LOCAL_MODALITIES = None
+        _TRITON_PACK_LOCAL_MODALITIES_LOADED = True
+    fn = _TRITON_PACK_LOCAL_MODALITIES
+    return (
+        fn(text, text_indices, video, video_indices, audio, audio_indices, start, rows, padded_rows)
+        if callable(fn)
+        else None
+    )
