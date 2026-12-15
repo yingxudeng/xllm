@@ -56,6 +56,30 @@ def dcp_layer_options(layer: Attention) -> int:
     return int(getattr(cfg, "index_topk", 2048)) if cfg is not None else 2048
 
 
+_TRITON_CP_SCATTER_ROWS: object = None
+_TRITON_CP_SCATTER_LOADED = False
+
+
+def _cp_scatter_rows(
+    src: torch.Tensor,
+    query_index: torch.Tensor,
+    total_local: int,
+    valid_mask: torch.Tensor | None = None,
+    fill_value: int = 0,
+) -> torch.Tensor | None:
+    global _TRITON_CP_SCATTER_ROWS, _TRITON_CP_SCATTER_LOADED
+    if not _TRITON_CP_SCATTER_LOADED:
+        try:
+            from xllm.python.kernels_npu.triton.cp_scatter import triton_cp_scatter_rows
+
+            _TRITON_CP_SCATTER_ROWS = triton_cp_scatter_rows
+        except Exception:
+            _TRITON_CP_SCATTER_ROWS = None
+        _TRITON_CP_SCATTER_LOADED = True
+    fn = _TRITON_CP_SCATTER_ROWS
+    return fn(src, query_index, total_local, valid_mask, fill_value) if callable(fn) else None
+
+
 class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
     def __init__(
         self,
@@ -336,8 +360,10 @@ class SfaDcpAttentionBackend(NpuPagedAttentionBackend):
                 cp_context.segment_kv_seq_lens_tensor,
                 block_table=self._segment_block_table(block_table, cp_context),
             )
-            local_output = torch.zeros_like(q_latent)
-            local_output.index_copy_(0, query_index, output)
+            local_output = _cp_scatter_rows(output, query_index, q_latent.shape[0], cp_context.shard_valid_mask)
+            if local_output is None:
+                local_output = torch.zeros_like(q_latent)
+                local_output.index_copy_(0, query_index, output)
             return local_output
 
         self._impl._record_query_gather_context(q_latent, q_pe, attn_metadata)

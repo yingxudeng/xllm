@@ -1444,8 +1444,16 @@ class DeepseekV3Indexer(nn.Module):
         else:
             topk = self._select_unquantized(q, index_cache, weights, ctx, block_table)
         if ctx.cp_context is not None:
-            local_topk = topk.new_full((ctx.cp_context.total_local, *topk.shape[1:]), -1)
-            local_topk.index_copy_(0, ctx.cp_context.query_index, topk)
+            local_topk = _cp_scatter_rows(
+                topk,
+                ctx.cp_context.query_index,
+                ctx.cp_context.total_local,
+                ctx.cp_context.shard_valid_mask,
+                fill_value=-1,
+            )
+            if local_topk is None:
+                local_topk = topk.new_full((ctx.cp_context.total_local, *topk.shape[1:]), -1)
+                local_topk.index_copy_(0, ctx.cp_context.query_index, topk)
             topk = local_topk
         return topk
 
@@ -2266,3 +2274,27 @@ class DeepseekV3ForCausalLM(DeepseekV3CausalLMBase):
             self.model.layers[i].mlp.load_from_checkpoint(loader, p + "mlp.")
 
         loader.copy_replicated("model.norm.weight")
+
+
+_TRITON_CP_SCATTER_ROWS: object = None
+_TRITON_CP_SCATTER_LOADED = False
+
+
+def _cp_scatter_rows(
+    src: torch.Tensor,
+    query_index: torch.Tensor,
+    total_local: int,
+    valid_mask: torch.Tensor | None = None,
+    fill_value: int = 0,
+) -> torch.Tensor | None:
+    global _TRITON_CP_SCATTER_ROWS, _TRITON_CP_SCATTER_LOADED
+    if not _TRITON_CP_SCATTER_LOADED:
+        try:
+            from xllm.python.kernels_npu.triton.cp_scatter import triton_cp_scatter_rows
+
+            _TRITON_CP_SCATTER_ROWS = triton_cp_scatter_rows
+        except Exception:
+            _TRITON_CP_SCATTER_ROWS = None
+        _TRITON_CP_SCATTER_LOADED = True
+    fn = _TRITON_CP_SCATTER_ROWS
+    return fn(src, query_index, total_local, valid_mask, fill_value) if callable(fn) else None

@@ -1262,8 +1262,10 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             actual_seq_q=cp_context.q_cu_seqlens_tensor,
             actual_seq_kv=cp_context.segment_kv_seq_lens_tensor,
         )
-        local_output = q_latent.new_zeros(q_latent.shape)
-        local_output.index_copy_(0, query_index, output)
+        local_output = _cp_scatter_rows(output, query_index, q_latent.shape[0], cp_context.shard_valid_mask)
+        if local_output is None:
+            local_output = q_latent.new_zeros(q_latent.shape)
+            local_output.index_copy_(0, query_index, output)
         return local_output
 
     def mla_preprocess_context(
@@ -2070,8 +2072,10 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         # Scatter real-query outputs back into the padded [total_local] layout;
         # padding rows stay zero (they are never selected by restore_index in
         # the subsequent all-gather merge).
-        out_local = q_3d.new_zeros(local_tokens, self.num_heads * self.head_dim)
-        out_local.index_copy_(0, cp_context.query_index, output)
+        out_local = _cp_scatter_rows(output, cp_context.query_index, local_tokens, cp_context.shard_valid_mask)
+        if out_local is None:
+            out_local = q_3d.new_zeros(local_tokens, self.num_heads * self.head_dim)
+            out_local.index_copy_(0, cp_context.query_index, output)
         return out_local
 
     # ------------------------------------------------------------------
@@ -2325,3 +2329,27 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         return copy_into_execution_buffer(
             ("SHARED_FULL_SLOT_MAPPING", self._active_full_layer, tuple(translated.shape)), translated
         )
+
+
+_TRITON_CP_SCATTER_ROWS: object = None
+_TRITON_CP_SCATTER_LOADED = False
+
+
+def _cp_scatter_rows(
+    src: torch.Tensor,
+    query_index: torch.Tensor,
+    total_local: int,
+    valid_mask: torch.Tensor | None = None,
+    fill_value: int = 0,
+) -> torch.Tensor | None:
+    global _TRITON_CP_SCATTER_ROWS, _TRITON_CP_SCATTER_LOADED
+    if not _TRITON_CP_SCATTER_LOADED:
+        try:
+            from xllm.python.kernels_npu.triton.cp_scatter import triton_cp_scatter_rows
+
+            _TRITON_CP_SCATTER_ROWS = triton_cp_scatter_rows
+        except Exception:
+            _TRITON_CP_SCATTER_ROWS = None
+        _TRITON_CP_SCATTER_LOADED = True
+    fn = _TRITON_CP_SCATTER_ROWS
+    return fn(src, query_index, total_local, valid_mask, fill_value) if callable(fn) else None
