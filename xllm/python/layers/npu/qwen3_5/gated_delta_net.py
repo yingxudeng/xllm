@@ -330,9 +330,20 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         output = chunk_outputs[0] if len(chunk_outputs) == 1 else torch.cat(chunk_outputs, dim=0)
         output = output.reshape(batch_size * width, self.value_dim)
         if metadata.packed_to_dense is not None:
-            if metadata.dense_to_packed is not None:
-                output = torch.cat((output, torch.zeros_like(output[:1])), dim=0)
-            output = output.index_select(0, metadata.packed_to_dense)
+            unpadded = None
+            if metadata.dense_to_packed is not None and output.device.type == "npu":
+                try:
+                    from xllm.python.kernels_npu.triton.gdn_verify_unpad import triton_gdn_verify_unpad
+                except ImportError:
+                    triton_gdn_verify_unpad = None
+                if triton_gdn_verify_unpad is not None:
+                    unpadded = triton_gdn_verify_unpad(output, metadata.packed_to_dense)
+            if unpadded is not None:
+                output = unpadded
+            else:
+                if metadata.dense_to_packed is not None:
+                    output = torch.cat((output, torch.zeros_like(output[:1])), dim=0)
+                output = output.index_select(0, metadata.packed_to_dense)
         return output
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
