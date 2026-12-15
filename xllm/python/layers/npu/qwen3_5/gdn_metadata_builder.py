@@ -358,6 +358,28 @@ class Qwen3_5GdnMetadataBuilder:
     ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:
         if has_initial_state.shape != read_indices.shape:
             raise ValueError("Qwen3.5 state validity must be sequence-scoped")
+        if (
+            self._shared_layout is not None
+            and self._shared_layout.num_slabs
+            and self._row_table is not None
+            and read_indices.device.type == "npu"
+        ):
+            try:
+                from xllm.python.kernels_npu.triton.gdn_shared_metadata import (
+                    triton_gdn_shared_prefill_roles_slab,
+                )
+            except ImportError:
+                triton_gdn_shared_prefill_roles_slab = None
+            if triton_gdn_shared_prefill_roles_slab is not None:
+                role_indices = triton_gdn_shared_prefill_roles_slab(
+                    self._row_table.rows(),
+                    read_indices,
+                    write_indices,
+                    has_initial_state,
+                    len(self._group_slots),
+                )
+                if role_indices is not None:
+                    return tuple(tuple(role.unbind(0)) for role in role_indices.unbind(0))
         packed = self._shared_state_indices(torch.cat((read_indices, write_indices)))
         batch_size = read_indices.numel()
         packed_read = torch.where(has_initial_state[None, :, None], packed[:, :batch_size], -1)
@@ -400,6 +422,33 @@ class Qwen3_5GdnMetadataBuilder:
                 out = indices.new_empty((groups, indices.numel(), 2))
             shared_linear_state_indices_out(indices, rows, out)
             return out
+        if not layout.num_slabs and indices.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.gdn_shared_metadata import (
+                    triton_gdn_shared_state_indices_mirrored,
+                )
+            except ImportError:
+                triton_gdn_shared_state_indices_mirrored = None
+            if triton_gdn_shared_state_indices_mirrored is not None:
+                if layout.conv_row_stride is None:
+                    divisor = gcd(layout.slot_bytes, layout.conv_row_bytes)
+                    conv_num = layout.slot_bytes // divisor
+                    conv_den = layout.conv_row_bytes // divisor
+                else:
+                    conv_num = 1
+                    conv_den = 1
+                fused = triton_gdn_shared_state_indices_mirrored(
+                    rows,
+                    indices,
+                    groups,
+                    conv_stride=layout.conv_row_stride,
+                    conv_numerator=conv_num,
+                    conv_denominator=conv_den,
+                    ssm_stride=layout.ssm_row_stride,
+                    out=out,
+                )
+                if fused is not None:
+                    return fused
         rows = rows.index_select(1, indices.clamp_min(0).to(torch.int64))
         if layout.num_slabs:
             packed = rows.view(groups, 2, -1).transpose(1, 2).contiguous()
