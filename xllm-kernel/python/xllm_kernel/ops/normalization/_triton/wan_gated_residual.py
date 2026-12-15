@@ -7,8 +7,19 @@ import triton.language as tl
 
 from xllm_kernel.ops.normalization._triton._validation import _validate_hidden, _validate_modulation
 
+_NUM_VECTOR_CORES = 48
 
-@triton.jit
+
+@triton.jit(
+    do_not_specialize=[
+        "hidden_batch_stride",
+        "hidden_token_stride",
+        "branch_batch_stride",
+        "branch_token_stride",
+        "gate_batch_stride",
+        "tokens",
+    ]
+)
 def _gated_residual_kernel(
     hidden: tl.tensor,
     branch: tl.tensor,
@@ -23,23 +34,30 @@ def _gated_residual_kernel(
     width: tl.constexpr,
     block_size: tl.constexpr,
 ) -> None:
-    token = tl.program_id(0)
-    batch = tl.program_id(1)
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    batch = tl.program_id(1).to(tl.int64)
     column = tl.arange(0, block_size)
     valid = column < width
-    values = tl.load(hidden + batch * hidden_batch_stride + token * hidden_token_stride + column, valid, 0).to(
-        tl.float32
-    )
-    branches = tl.load(branch + batch * branch_batch_stride + token * branch_token_stride + column, valid, 0).to(
-        tl.float32
-    )
+    # Hoist the broadcast gate once per VectorCore across all assigned tokens.
     gates = tl.load(gate + batch * gate_batch_stride + column, valid, 0)
-    result = values + branches * gates
-    tl.store(
-        output + (batch * tokens + token) * width + column,
-        result.to(tl.bfloat16, fp_downcast_rounding="rtne"),
-        valid,
-    )
+    h_batch = hidden + batch * hidden_batch_stride
+    b_batch = branch + batch * branch_batch_stride
+    o_batch = output + batch * tokens.to(tl.int64) * width
+
+    tokens_per_prog = (tokens + num_progs - 1) // num_progs
+    t_start = pid * tokens_per_prog
+    t_end = tl.minimum(t_start + tokens_per_prog, tokens)
+    for token in range(t_start, t_end):
+        t64 = token.to(tl.int64)
+        values = tl.load(h_batch + t64 * hidden_token_stride + column, valid, 0).to(tl.float32)
+        branches = tl.load(b_batch + t64 * branch_token_stride + column, valid, 0).to(tl.float32)
+        result = values + branches * gates
+        tl.store(
+            o_batch + t64 * width + column,
+            result.to(tl.bfloat16, fp_downcast_rounding="rtne"),
+            valid,
+        )
 
 
 def wan_gated_residual(hidden: torch.Tensor, branch: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
@@ -54,7 +72,8 @@ def wan_gated_residual(hidden: torch.Tensor, branch: torch.Tensor, gate: torch.T
         raise ValueError("Wan residual branch must match the hidden shape, dtype, device and unit last stride")
     batch, tokens, width = hidden.shape
     output = torch.empty(hidden.shape, device=hidden.device, dtype=hidden.dtype)
-    _gated_residual_kernel[(tokens, batch)](
+    cores_per_batch = max(1, _NUM_VECTOR_CORES // batch)
+    _gated_residual_kernel[(min(cores_per_batch, tokens), batch)](
         hidden,
         branch,
         gate,

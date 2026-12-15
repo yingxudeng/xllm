@@ -7,8 +7,10 @@ import triton.language as tl
 
 from xllm_kernel.ops.normalization._triton._validation import _validate_hidden, _validate_modulation
 
+_NUM_VECTOR_CORES = 48
 
-@triton.jit
+
+@triton.jit(do_not_specialize=["scale_batch_stride", "shift_batch_stride", "tokens"])
 def _modulation_kernel(
     normalized: tl.tensor,
     output: tl.tensor,
@@ -20,19 +22,28 @@ def _modulation_kernel(
     width: tl.constexpr,
     block_size: tl.constexpr,
 ) -> None:
-    token = tl.program_id(0)
-    batch = tl.program_id(1)
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    batch = tl.program_id(1).to(tl.int64)
     column = tl.arange(0, block_size)
     valid = column < width
-    values = tl.load(normalized + (batch * tokens + token) * width + column, valid, 0)
-    scales = tl.load(scale + batch * scale_batch_stride + column, valid, 0)
+    # Hoist broadcast modulation parameters once per VectorCore across all assigned tokens.
+    one_plus_scale = 1.0 + tl.load(scale + batch * scale_batch_stride + column, valid, 0)
     shifts = tl.load(shift + batch * shift_batch_stride + column, valid, 0)
-    result = values * (1.0 + scales) + shifts
-    tl.store(
-        output + (batch * tokens + token) * width + column,
-        result.to(tl.bfloat16, fp_downcast_rounding="rtne"),
-        valid,
-    )
+    base_offset = batch * tokens.to(tl.int64) * width
+
+    tokens_per_prog = (tokens + num_progs - 1) // num_progs
+    t_start = pid * tokens_per_prog
+    t_end = tl.minimum(t_start + tokens_per_prog, tokens)
+    for token in range(t_start, t_end):
+        row_offset = base_offset + token.to(tl.int64) * width + column
+        values = tl.load(normalized + row_offset, valid, 0)
+        result = values * one_plus_scale + shifts
+        tl.store(
+            output + row_offset,
+            result.to(tl.bfloat16, fp_downcast_rounding="rtne"),
+            valid,
+        )
 
 
 def wan_layer_norm_modulation(
@@ -46,7 +57,8 @@ def wan_layer_norm_modulation(
     # reduction order crosses BF16 midpoints and changes Wan's denoising path.
     normalized = torch.nn.functional.layer_norm(hidden.float(), (width,), eps=eps)
     output = torch.empty(hidden.shape, device=hidden.device, dtype=hidden.dtype)
-    _modulation_kernel[(tokens, batch)](
+    cores_per_batch = max(1, _NUM_VECTOR_CORES // batch)
+    _modulation_kernel[(min(cores_per_batch, tokens), batch)](
         normalized,
         output,
         scale,
