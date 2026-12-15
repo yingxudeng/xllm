@@ -46,8 +46,23 @@ class FlashComm1Context:
         return torch.nn.functional.pad(hidden, (0, 0, 0, padding)) if padding else hidden.contiguous()
 
     def shard(self, hidden: torch.Tensor) -> torch.Tensor:
-        padded = self._pad(hidden)
-        return padded.narrow(0, self.tp_rank * self.local_num_tokens, self.local_num_tokens).contiguous()
+        if hidden.ndim != 2 or hidden.shape[0] != self.num_tokens:
+            raise ValueError("FlashComm1 requires 2D hidden states matching the configured token count")
+        start = self.tp_rank * self.local_num_tokens
+        end = start + self.local_num_tokens
+        if end <= self.num_tokens:
+            return hidden.narrow(0, start, self.local_num_tokens).contiguous()
+        if start >= self.num_tokens:
+            return torch.zeros(
+                (self.local_num_tokens, hidden.shape[1]),
+                dtype=hidden.dtype,
+                device=hidden.device,
+            )
+        valid = self.num_tokens - start
+        return torch.nn.functional.pad(
+            hidden.narrow(0, start, valid),
+            (0, 0, 0, self.local_num_tokens - valid),
+        )
 
     def gather(self, hidden: torch.Tensor) -> torch.Tensor:
         if hidden.ndim != 2 or hidden.shape[0] != self.local_num_tokens:
