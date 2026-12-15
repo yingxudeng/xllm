@@ -231,6 +231,15 @@ class DeepseekYarnRotaryEmbedding(RotaryEmbedding):
         self.register_buffer("cos_sin_cache", cache.contiguous(), persistent=False)
 
     def forward(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.cos_sin_cache.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.yarn_rope_gather import triton_gather_yarn_rope_cos_sin
+            except ImportError:
+                triton_gather_yarn_rope_cos_sin = None
+            if triton_gather_yarn_rope_cos_sin is not None:
+                fused = triton_gather_yarn_rope_cos_sin(self.cos_sin_cache, positions)
+                if fused is not None:
+                    return fused
         half_cos, half_sin = gather_half_rope_cos_sin(self.cos_sin_cache, positions)
         cos, sin = _expand_interleave_rope_cos_sin(half_cos, half_sin)
         return half_cos, half_sin, cos, sin
