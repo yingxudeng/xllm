@@ -741,6 +741,22 @@ class Glm5NextIndexer(nn.Module):
             layout_k="PA_BBND",
         )
         indices = indices.reshape(*query.shape[:2], -1)
+        if ((self.index_kpool_always_select_tail and query.shape[1] > 1) or in_acl_graph()) and indices.device.type in (
+            "npu",
+            "privateuseone",
+        ):
+            from xllm.python.kernels_npu.triton.kpool_tail_scatter import finalize_kpool_fused_indices
+
+            fused = finalize_kpool_fused_indices(
+                indices,
+                token_count,
+                attention_mask,
+                self.topk,
+                rate,
+                always_select_tail=self.index_kpool_always_select_tail,
+            )
+            if fused is not None:
+                return fused
         if self.index_kpool_always_select_tail and query.shape[1] > 1:
             query_width = query.shape[1]
             visible = (token_count[:, None] + torch.arange(1 - query_width, 1, device=query.device)).clamp_min_(0)
