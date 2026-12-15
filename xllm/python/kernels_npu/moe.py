@@ -810,12 +810,22 @@ def ep_moe_w8a8(
         # returning. Expert IDs are small exact integers in FP32. Integer
         # ArgSort falls back to AiCPU on this runtime; FP32 keeps this
         # permutation on AiCore.
-        expert_ids = torch.arange(local_experts, dtype=torch.float32, device=flat.device).repeat(ep_size)
-        recv_experts = torch.repeat_interleave(expert_ids, received_counts, output_size=recv_rows)
-        order = torch.argsort(recv_experts, stable=True)
-        received_i8 = received[:, :width].contiguous().index_select(0, order)
-        received_scale = received[:, width:].contiguous().view(torch.float32).reshape(-1).index_select(0, order)
-        group_list = received_counts.reshape(ep_size, local_experts).sum(0)
+        from xllm.python.kernels_npu.triton.ep_moe_group_unpack import (
+            can_use_fused_ep_moe_group_unpack,
+            fused_ep_moe_group_unpack,
+        )
+
+        if can_use_fused_ep_moe_group_unpack(received, received_counts, ep_size, local_experts, width):
+            received_i8, received_scale, order, group_list = fused_ep_moe_group_unpack(
+                received, received_counts, ep_size, local_experts, width
+            )
+        else:
+            expert_ids = torch.arange(local_experts, dtype=torch.float32, device=flat.device).repeat(ep_size)
+            recv_experts = torch.repeat_interleave(expert_ids, received_counts, output_size=recv_rows)
+            order = torch.argsort(recv_experts, stable=True)
+            received_i8 = received[:, :width].contiguous().index_select(0, order)
+            received_scale = received[:, width:].contiguous().view(torch.float32).reshape(-1).index_select(0, order)
+            group_list = received_counts.reshape(ep_size, local_experts).sum(0)
         expert_output = _grouped_w8a8_experts(
             received_i8,
             received_scale,
