@@ -759,6 +759,11 @@ def _scatter_multimodal(
     Assumes every multimodal token of the modality is in the current batch (i.e.
     enable_chunked_prefill=False). In-place: both tensors are mutated.
     """
+    if inputs_embeds.device.type == "npu":
+        from xllm.python.kernels_npu.triton.scatter_multimodal import fused_scatter_multimodal
+
+        if fused_scatter_multimodal(inputs_embeds, deepstack_acc, embeds, mask, visual_dim, num_level):
+            return
     if num_level > 0:
         main, multiscale = torch.split(embeds, [visual_dim, visual_dim * num_level], dim=-1)
     else:
