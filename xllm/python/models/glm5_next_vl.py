@@ -274,33 +274,57 @@ class VisionAttention(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         seq_length = hidden_states.shape[0]
-        # Reshape over the LOCAL heads (num_heads_local); the qkv
-        # ColumnParallelLinear emits [seq, 3*num_heads_local*head_dim].
-        qkv = self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads_local, self.head_dim).permute(1, 0, 2, 3)
-        query_states, key_states, value_states = qkv.unbind(0)
-
-        query_states = self.q_norm(query_states)
-        key_states = self.k_norm(key_states)
-
         cos, sin = position_embeddings
-        query_states, key_states = _apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
+        qkv_proj = self.qkv(hidden_states)
+        use_fused = False
+        if qkv_proj.device.type == "npu":
+            from xllm.python.kernels_npu.triton.vision_qkv_norm_rope import (
+                can_use_triton_vision_qkv_norm_rope,
+                fused_vision_qkv_norm_rope_bhsd,
+            )
+
+            use_fused = can_use_triton_vision_qkv_norm_rope(qkv_proj, cos, sin, self.num_heads_local, self.head_dim)
+        if use_fused:
+            query_states, key_states, value_states = fused_vision_qkv_norm_rope_bhsd(
+                qkv_proj,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                cos,
+                sin,
+                self.num_heads_local,
+                self.head_dim,
+                self.q_norm.eps,
+            )
+        else:
+            # Reshape over the LOCAL heads (num_heads_local); the qkv
+            # ColumnParallelLinear emits [seq, 3*num_heads_local*head_dim].
+            qkv = qkv_proj.reshape(seq_length, 3, self.num_heads_local, self.head_dim).permute(1, 0, 2, 3)
+            query_states, key_states, value_states = qkv.unbind(0)
+
+            query_states = self.q_norm(query_states)
+            key_states = self.k_norm(key_states)
+
+            query_states, key_states = _apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
+
+            query_states = query_states.transpose(0, 1).unsqueeze(0)
+            key_states = key_states.transpose(0, 1).unsqueeze(0)
+            value_states = value_states.transpose(0, 1).unsqueeze(0)
 
         # Varlen attention via per-chunk SDPA loop (matches HF
         # transformers.models.glm_ocr bit-identically; the npu_fusion_attention
         # fused path drifted ~0.998 on the full ViT so it is intentionally not
         # used -- see the standalone precision harness in vit_precision/).
-        query_states = query_states.transpose(0, 1).unsqueeze(0)
-        key_states = key_states.transpose(0, 1).unsqueeze(0)
-        value_states = value_states.transpose(0, 1).unsqueeze(0)
+        if len(split_sizes) == 1:
+            attn_output = F.scaled_dot_product_attention(query_states, key_states, value_states).transpose(1, 2)
+        else:
+            q_chunks = torch.split(query_states, split_sizes, dim=2)
+            k_chunks = torch.split(key_states, split_sizes, dim=2)
+            v_chunks = torch.split(value_states, split_sizes, dim=2)
 
-        q_chunks = torch.split(query_states, split_sizes, dim=2)
-        k_chunks = torch.split(key_states, split_sizes, dim=2)
-        v_chunks = torch.split(value_states, split_sizes, dim=2)
-
-        attn_outputs: list[torch.Tensor] = []
-        for q, k, v in zip(q_chunks, k_chunks, v_chunks):
-            attn_outputs.append(F.scaled_dot_product_attention(q, k, v).transpose(1, 2))
-        attn_output = torch.cat(attn_outputs, dim=1)
+            attn_outputs: list[torch.Tensor] = []
+            for q, k, v in zip(q_chunks, k_chunks, v_chunks):
+                attn_outputs.append(F.scaled_dot_product_attention(q, k, v).transpose(1, 2))
+            attn_output = torch.cat(attn_outputs, dim=1)
 
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
         attn_output = self.proj(attn_output)
