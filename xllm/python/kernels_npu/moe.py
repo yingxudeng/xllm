@@ -827,8 +827,10 @@ def ep_moe_w8a8(
             hidden.dtype,
             swiglu_limit,
         )
-        unsorted = torch.empty_like(expert_output)
-        unsorted.index_copy_(0, order, expert_output)
+        unsorted = _moe_unsort_scatter(expert_output, order)
+        if unsorted is None:
+            unsorted = torch.empty_like(expert_output)
+            unsorted.index_copy_(0, order, expert_output)
         returned = unsorted.new_empty((sum(send_splits), *unsorted.shape[1:]))
         _distributed.all_to_all_single_(
             returned, unsorted, group, output_split_sizes=send_splits, input_split_sizes=recv_splits
@@ -1312,3 +1314,24 @@ __all__ = [
     "moe_gmm1",
     "moe_gmm2_combine",
 ]
+
+
+_TRITON_MOE_UNSORT_SCATTER: object = None
+_TRITON_MOE_UNSORT_SCATTER_LOADED = False
+
+
+def _moe_unsort_scatter(
+    expert_output: torch.Tensor,
+    order: torch.Tensor,
+) -> torch.Tensor | None:
+    global _TRITON_MOE_UNSORT_SCATTER, _TRITON_MOE_UNSORT_SCATTER_LOADED
+    if not _TRITON_MOE_UNSORT_SCATTER_LOADED:
+        try:
+            from xllm.python.kernels_npu.triton.moe_unsort_scatter import triton_moe_unsort_scatter
+
+            _TRITON_MOE_UNSORT_SCATTER = triton_moe_unsort_scatter
+        except Exception:
+            _TRITON_MOE_UNSORT_SCATTER = None
+        _TRITON_MOE_UNSORT_SCATTER_LOADED = True
+    fn = _TRITON_MOE_UNSORT_SCATTER
+    return fn(expert_output, order) if callable(fn) else None
