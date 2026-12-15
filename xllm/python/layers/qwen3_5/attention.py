@@ -117,25 +117,49 @@ class Qwen3_5Attention(nn.Module):
         if positions.dim() not in (1, 2) or (positions.dim() == 2 and positions.shape[0] != 3):
             raise ValueError("unfused Qwen3.5 attention requires [N] or [3, N] positions")
         qkv = self.qkv_proj(hidden)
-        if self.attn_output_gate:
-            q_gate, k, v = qkv.split(
-                [2 * self.q_size, self.kv_size, self.kv_size],
-                dim=-1,
+        fused = None
+        if qkv.device.type in ("npu", "privateuseone"):
+            from xllm.python.kernels_npu.triton.qwen35_qkv_gemma_mrope import (
+                triton_qwen35_split_qkv_gemma_norm_partial_rope,
             )
-            q_gate = q_gate.view(-1, self.num_heads, 2 * self.head_dim)
-            q, gate = q_gate.chunk(2, dim=-1)
+
+            fused = triton_qwen35_split_qkv_gemma_norm_partial_rope(
+                qkv,
+                positions,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.rotary.cos_sin_cache,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                rotary_dim=self.rotary.rotary_dim,
+                eps=self.q_norm.eps,
+                attn_output_gate=self.attn_output_gate,
+                mrope_section=self.rotary.mrope_section,
+                mrope_interleaved=self.rotary.mrope_interleaved,
+            )
+        if fused is not None:
+            q, gate, k, v = fused
         else:
-            q, k, v = qkv.split(
-                [self.q_size, self.kv_size, self.kv_size],
-                dim=-1,
-            )
-            q = q.view(-1, self.num_heads, self.head_dim)
-            gate = None
-        k = k.view(-1, self.num_kv_heads, self.head_dim)
-        q = self.q_norm(q)
-        k = self.k_norm(k)
-        q = self.rotary(positions, q).reshape(-1, self.q_size)
-        k = self.rotary(positions, k).reshape(-1, self.kv_size)
+            if self.attn_output_gate:
+                q_gate, k, v = qkv.split(
+                    [2 * self.q_size, self.kv_size, self.kv_size],
+                    dim=-1,
+                )
+                q_gate = q_gate.view(-1, self.num_heads, 2 * self.head_dim)
+                q, gate = q_gate.chunk(2, dim=-1)
+            else:
+                q, k, v = qkv.split(
+                    [self.q_size, self.kv_size, self.kv_size],
+                    dim=-1,
+                )
+                q = q.view(-1, self.num_heads, self.head_dim)
+                gate = None
+            k = k.view(-1, self.num_kv_heads, self.head_dim)
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+            q = self.rotary(positions, q).reshape(-1, self.q_size)
+            k = self.rotary(positions, k).reshape(-1, self.kv_size)
         output = self.attn(q, k, v)
         if gate is not None:
             output = output * torch.sigmoid(gate.reshape(-1, self.q_size))
