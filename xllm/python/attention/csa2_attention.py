@@ -648,21 +648,8 @@ class Csa2AttentionBackend(DsaAttentionBackend):
             prev_ctx = ctx_len - q_len
             q_seq = q[token_offset : token_offset + q_len]
             kv_seq = kv[token_offset : token_offset + q_len]
-            ring_pos = (prev_ctx - self.sliding_window) + torch.arange(self.sliding_window, device=q.device)
-            if swa_flat is not None and swa_bt is not None:
-                ring_rows = swa_flat.index_select(0, _cache_slots(swa_bt, seq, ring_pos.clamp_min(0), swa_bs))
-            else:
-                ring_rows = q.new_zeros((self.sliding_window, kv_seq.size(-1)))
-            # Unwritten rows can contain NaN/Inf. Score masking alone still
-            # lets zero probabilities multiply those values in the reduction.
-            # The gather owns this storage; masking does not change the cache.
-            ring_rows.masked_fill_((ring_pos < 0).unsqueeze(-1), 0)
-            kv_seq = torch.where(ctx_len > 0, kv_seq, 0)
-            positions_seq = prev_ctx + torch.arange(q_len, device=q.device)
-            col_pos = torch.cat((ring_pos, positions_seq), dim=0)
-            window_idxs = _window_visible_idxs(positions_seq, col_pos, self.sliding_window)
-
-            compress_kv = None
+            shared_key_cache = None
+            shared_key_table = None
             if compressed_rows is not None:
                 shared_key_cache = shared.key_cache
                 shared_key_table = shared.key_block_table
@@ -671,18 +658,64 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                         f"DeepSeek-V4.1 layer {layer_id} has no shared key cache for its "
                         f"compressed rows; its group kv source must run first"
                     )
-                compress_kv = self._gather_cache_rows(shared_key_cache, shared_key_table, seq, compressed_rows)
-                committed = torch.div(ctx_len, ratio, rounding_mode="floor")
-                valid_rows = compressed_rows < committed
-                compress_kv.masked_fill_(~valid_rows.unsqueeze(-1), 0)
-            if compress_kv is not None:
-                kv_cat = torch.cat((ring_rows, kv_seq, compress_kv), dim=0)
-                idxs = torch.cat((window_idxs, topk[seq][:q_len]), dim=-1)
-            else:
-                kv_cat = torch.cat((ring_rows, kv_seq), dim=0)
-                idxs = window_idxs
-            kv_cat_f = kv_cat.to(torch.float32)
-            row_mask = _picked_row_mask(idxs, kv_cat.size(0))
+
+            used_fused_prep = False
+            if q.device.type in ("npu", "privateuseone") and q_len > 0:
+                from xllm.python.kernels_npu.triton.csa2_attention_prep import (
+                    can_use_fused_csa2_attention_prep,
+                    fused_csa2_attention_prep,
+                )
+
+                cmp_flat = (
+                    shared_key_cache.view(-1, shared_key_cache.size(-1)) if shared_key_cache is not None else None
+                )
+                if can_use_fused_csa2_attention_prep(kv_seq, swa_flat, cmp_flat, q_len):
+                    kv_cat_f, row_mask = fused_csa2_attention_prep(
+                        swa_flat=swa_flat,
+                        swa_bt_row=swa_bt[seq] if swa_bt is not None else None,
+                        swa_bs=swa_bs,
+                        kv_seq=kv_seq,
+                        cmp_flat=cmp_flat,
+                        cmp_bt_row=shared_key_table[seq] if shared_key_table is not None else None,
+                        cmp_bs=shared_key_cache.size(1) if shared_key_cache is not None else 1,
+                        ctx_len=ctx_len,
+                        q_len=q_len,
+                        sliding_window=self.sliding_window,
+                        capacity=capacity if shared_key_cache is not None else 0,
+                        ratio=ratio,
+                        topk_seq=topk[seq][:q_len] if (shared_key_cache is not None and topk is not None) else None,
+                    )
+                    used_fused_prep = True
+
+            if not used_fused_prep:
+                ring_pos = (prev_ctx - self.sliding_window) + torch.arange(self.sliding_window, device=q.device)
+                if swa_flat is not None and swa_bt is not None:
+                    ring_rows = swa_flat.index_select(0, _cache_slots(swa_bt, seq, ring_pos.clamp_min(0), swa_bs))
+                else:
+                    ring_rows = q.new_zeros((self.sliding_window, kv_seq.size(-1)))
+                # Unwritten rows can contain NaN/Inf. Score masking alone still
+                # lets zero probabilities multiply those values in the reduction.
+                # The gather owns this storage; masking does not change the cache.
+                ring_rows.masked_fill_((ring_pos < 0).unsqueeze(-1), 0)
+                kv_seq = torch.where(ctx_len > 0, kv_seq, 0)
+                positions_seq = prev_ctx + torch.arange(q_len, device=q.device)
+                col_pos = torch.cat((ring_pos, positions_seq), dim=0)
+                window_idxs = _window_visible_idxs(positions_seq, col_pos, self.sliding_window)
+
+                compress_kv = None
+                if shared_key_cache is not None and shared_key_table is not None and compressed_rows is not None:
+                    compress_kv = self._gather_cache_rows(shared_key_cache, shared_key_table, seq, compressed_rows)
+                    committed = torch.div(ctx_len, ratio, rounding_mode="floor")
+                    valid_rows = compressed_rows < committed
+                    compress_kv.masked_fill_(~valid_rows.unsqueeze(-1), 0)
+                if compress_kv is not None:
+                    kv_cat = torch.cat((ring_rows, kv_seq, compress_kv), dim=0)
+                    idxs = torch.cat((window_idxs, topk[seq][:q_len]), dim=-1)
+                else:
+                    kv_cat = torch.cat((ring_rows, kv_seq), dim=0)
+                    idxs = window_idxs
+                kv_cat_f = kv_cat.to(torch.float32)
+                row_mask = _picked_row_mask(idxs, kv_cat.size(0))
 
             for tile_start in range(0, q_len, _ATTENTION_QUERY_TILE):
                 tile_end = min(tile_start + _ATTENTION_QUERY_TILE, q_len)
