@@ -236,23 +236,7 @@ class KdaLinearAttentionMixin:
             seq_len = int(q_cu_list[-1])
             hidden_shape = (1, seq_len, -1, head_dim)
 
-        query, key, value = torch.split(mixed_qkv.transpose(1, 2), [qkv_dim] * 3, dim=-1)
-        query = query.view(hidden_shape)
-        key = key.view(hidden_shape)
-        value = value.view(hidden_shape)
-
-        # ``beta`` arrives as [B, S, nh] and is already correct for both
-        # layouts: per-sequence [num_seqs, per_seq_len, nh] when the batch rows
-        # map 1:1 to sequences, and flattened [1, T, nh] (T = sum of q_cu) for
-        # the varlen multi-sequence path. Re-viewing it as
-        # (num_seqs, seq_len, nh) assumes a uniform per-seq length == the
-        # flattened total and crashes on multi-sequence decode batches
-        # (e.g. 2 concurrent requests: view [2, 2, 4] on 8 elements).
-        # KDA ops require fp32 gate/beta (the pure-torch reference also
-        # upcasts them); the model hands them in bf16.
-        b = beta.to(torch.float32)
         fuse_gate = gate_lb is not None and -5.0 <= gate_lb < 0.0
-        g = (raw_gate_proj if fuse_gate else forget_gate.gate_from_raw(raw_gate_proj)).view(hidden_shape).float()
         _gate_kwargs = (
             {
                 "a_log": forget_gate.A_log.contiguous(),
@@ -264,14 +248,31 @@ class KdaLinearAttentionMixin:
             if fuse_gate
             else {"use_gate_in_kernel": False}
         )
+        mixed_qkv_t = mixed_qkv.transpose(1, 2)
+        gate_source = raw_gate_proj if fuse_gate else forget_gate.gate_from_raw(raw_gate_proj)
         if not is_prefill:
             # decode (incl. multi-token speculative varlen): recurrent_kda on
             # packed TND [T, nh, hd] with cu_seqlens.
-            q_tnd = query.reshape(-1, num_heads_local, head_dim).to(torch.bfloat16).contiguous()
-            k_tnd = key.reshape(-1, num_heads_local, head_dim).to(torch.bfloat16).contiguous()
-            v_tnd = value.reshape(-1, num_heads_local, head_dim).to(torch.bfloat16).contiguous()
-            g_tnd = g.reshape(-1, num_heads_local, head_dim).contiguous()
-            b_tnd = b.reshape(-1, num_heads_local).contiguous()
+            prepared = None
+            if in_graph and mixed_qkv_t.device.type == "npu":
+                try:
+                    from xllm.python.kernels_npu.triton.kda_prepare_decode import triton_kda_prepare_decode_inputs
+                except ImportError:
+                    triton_kda_prepare_decode_inputs = None
+                if triton_kda_prepare_decode_inputs is not None:
+                    prepared = triton_kda_prepare_decode_inputs(
+                        mixed_qkv_t, gate_source, beta, num_heads_local, head_dim
+                    )
+            if prepared is not None:
+                q_tnd, k_tnd, v_tnd, g_tnd, b_tnd = prepared
+                query = mixed_qkv_t
+            else:
+                query, key, value = torch.split(mixed_qkv_t, [qkv_dim] * 3, dim=-1)
+                q_tnd = query.reshape(-1, num_heads_local, head_dim).to(torch.bfloat16).contiguous()
+                k_tnd = key.reshape(-1, num_heads_local, head_dim).to(torch.bfloat16).contiguous()
+                v_tnd = value.reshape(-1, num_heads_local, head_dim).to(torch.bfloat16).contiguous()
+                g_tnd = gate_source.reshape(-1, num_heads_local, head_dim).float().contiguous()
+                b_tnd = beta.reshape(-1, num_heads_local).to(torch.float32).contiguous()
             if num_seqs != batch_size:
                 cu_seqlens = q_cu.to(torch.int32)
             elif seq_len == 1:
@@ -314,6 +315,12 @@ class KdaLinearAttentionMixin:
             # concurrent requests flattened to [1, 2, ...]) surfaced it.
             core_attn_out = core_attn_out.to(query.dtype).reshape(hidden_shape)
         else:
+            query, key, value = torch.split(mixed_qkv_t, [qkv_dim] * 3, dim=-1)
+            query = query.view(hidden_shape)
+            key = key.view(hidden_shape)
+            value = value.view(hidden_shape)
+            b = beta.to(torch.float32)
+            g = gate_source.view(hidden_shape).float()
             q_in = l2_norm(query)
             k_in = l2_norm(key)
             v_in = value.to(torch.bfloat16).contiguous()
@@ -490,12 +497,23 @@ class KdaLinearAttentionMixin:
             bias=None,
             activation=activation in ("silu", "swish"),
         )
-        c_split = conv_out.split(qkv_dim, dim=-1)
-        q = c_split[0].reshape(-1, nh, head_dim).to(torch.bfloat16)
-        k = c_split[1].reshape(-1, nh, head_dim).to(torch.bfloat16)
-        v = c_split[2].reshape(-1, nh, head_dim).to(torch.bfloat16)
-        gate_arg = gate.reshape(-1, nh, head_dim).float().contiguous()
-        beta_flat = beta.reshape(-1, nh).float().contiguous()
+        prepared = None
+        if in_graph and conv_out.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.kda_prepare_decode import triton_kda_prepare_decode_inputs
+            except ImportError:
+                triton_kda_prepare_decode_inputs = None
+            if triton_kda_prepare_decode_inputs is not None:
+                prepared = triton_kda_prepare_decode_inputs(conv_out, gate, beta, nh, head_dim)
+        if prepared is not None:
+            q, k, v, gate_arg, beta_flat = prepared
+        else:
+            c_split = conv_out.split(qkv_dim, dim=-1)
+            q = c_split[0].reshape(-1, nh, head_dim).to(torch.bfloat16)
+            k = c_split[1].reshape(-1, nh, head_dim).to(torch.bfloat16)
+            v = c_split[2].reshape(-1, nh, head_dim).to(torch.bfloat16)
+            gate_arg = gate.reshape(-1, nh, head_dim).float().contiguous()
+            beta_flat = beta.reshape(-1, nh).float().contiguous()
 
         core_out, _ = recurrent_kda(
             q,
