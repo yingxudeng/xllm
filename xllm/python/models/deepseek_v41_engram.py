@@ -394,9 +394,31 @@ class EngramHashState(nn.Module):
         n_heads = self.layout.n_heads
         max_ngram = self.layout.max_ngram_size
         device = input_ids.device
-        output = torch.zeros(num_tokens, num_layers, self.layout.n_hash_cols, dtype=torch.int32, device=device)
-        if num_tokens == 0:
+        if num_tokens == 0 or num_layers == 0 or n_heads == 0:
+            return torch.zeros(num_tokens, num_layers, self.layout.n_hash_cols, dtype=torch.int32, device=device)
+        if device.type == "npu" and query_start_loc.numel() >= 2 and max_ngram >= 2 and self.token_map.numel() > 0:
+            from xllm.python.kernels_npu.triton.engram_hash_lookback import fused_engram_hash_lookback
+
+            output, comp = fused_engram_hash_lookback(
+                input_ids,
+                positions,
+                query_start_loc,
+                dead_mask,
+                self.token_map,
+                self.multipliers,
+                self.primes,
+                self.offsets,
+                self._cache,
+                block_table,
+                swa_block_size,
+                max_ngram,
+                self.pad_id,
+                ENGRAM_DEAD_ID,
+            )
+            if slot_mapping is not None and self._cache is not None:
+                self._write_hash_cache(self._cache, comp, slot_mapping)
             return output
+        output = torch.zeros(num_tokens, num_layers, self.layout.n_hash_cols, dtype=torch.int32, device=device)
         pos = positions.reshape(-1).to(torch.int64)
         ids = input_ids.reshape(-1).to(torch.int64)
         req = self._sequence_index(pos, query_start_loc)
