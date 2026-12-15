@@ -304,7 +304,16 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
 
         # Match native project_split_inputs: project packed rows first, then
         # pad each request independently to the checkpoint stride.
-        mixed_qkv, a, b, z = (_pad(tensor) for tensor in self._project_verify_inputs(hidden))
+        projected = self._project_verify_inputs(hidden)
+        fused_pad = (
+            _gdn_verify_pad4(*projected, metadata.dense_to_packed, batch_size, width)
+            if metadata.dense_to_packed is not None
+            else None
+        )
+        if fused_pad is not None:
+            mixed_qkv, a, b, z = fused_pad
+        else:
+            mixed_qkv, a, b, z = (_pad(tensor) for tensor in projected)
         chunk_outputs = []
         for start in range(0, batch_size, _MEGA_GDN_MAX_DECODE_BATCH_SIZE):
             end = min(start + _MEGA_GDN_MAX_DECODE_BATCH_SIZE, batch_size)
@@ -363,3 +372,29 @@ class NpuQwen3_5GatedDeltaNet(nn.Module):
         else:
             raise TypeError(f"Unsupported Qwen3.5 GDN metadata: {type(metadata).__name__}")
         return self.out_proj(output.reshape(-1, self.value_dim))
+
+
+_TRITON_GDN_VERIFY_PAD4: object = None
+_TRITON_GDN_VERIFY_PAD4_LOADED = False
+
+
+def _gdn_verify_pad4(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    z: torch.Tensor,
+    dense_to_packed: torch.Tensor,
+    batch_size: int,
+    width: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    global _TRITON_GDN_VERIFY_PAD4, _TRITON_GDN_VERIFY_PAD4_LOADED
+    if not _TRITON_GDN_VERIFY_PAD4_LOADED:
+        try:
+            from xllm.python.kernels_npu.triton.gdn_verify_pad import triton_gdn_verify_pad4
+
+            _TRITON_GDN_VERIFY_PAD4 = triton_gdn_verify_pad4
+        except Exception:
+            _TRITON_GDN_VERIFY_PAD4 = None
+        _TRITON_GDN_VERIFY_PAD4_LOADED = True
+    fn = _TRITON_GDN_VERIFY_PAD4
+    return fn(mixed_qkv, a, b, z, dense_to_packed, batch_size, width) if callable(fn) else None
