@@ -4,7 +4,7 @@
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     https://github.com/xLLM-AI/xllm/blob/main/LICENSE
+#     https://www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
@@ -19,6 +19,20 @@ from __future__ import annotations
 from collections.abc import Callable
 
 import torch
+
+from xllm.python.model_executor.forward_context import in_acl_graph
+
+_NPU_CAPTURE_MIN_EAGER_ELEMENTS = 20 * 1024 * 1024
+_try_capture_aux_hidden_npu: Callable[..., bool] | None = None
+
+
+def _get_npu_capture() -> Callable[..., bool]:
+    global _try_capture_aux_hidden_npu
+    if _try_capture_aux_hidden_npu is None:
+        from xllm.python.kernels_npu.triton.aux_hidden_capture import try_capture_aux_hidden_npu
+
+        _try_capture_aux_hidden_npu = try_capture_aux_hidden_npu
+    return _try_capture_aux_hidden_npu
 
 
 class AuxHiddenCapture:
@@ -55,6 +69,13 @@ class AuxHiddenCapture:
         assert buffer is not None
         if self._transform is not None:
             hidden = self._transform(hidden)
+        in_graph = in_acl_graph()
+        if (
+            (in_graph or (residual is not None and hidden.numel() >= _NPU_CAPTURE_MIN_EAGER_ELEMENTS))
+            and hidden.device.type in ("npu", "privateuseone")
+            and _get_npu_capture()(hidden, residual, buffer, slot_id, in_graph=in_graph)
+        ):
+            return
         hidden_size = hidden.shape[-1]
         slot = buffer.narrow(-1, slot_id * hidden_size, hidden_size)
         if residual is None:
