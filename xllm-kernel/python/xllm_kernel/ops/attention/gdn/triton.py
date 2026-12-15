@@ -152,28 +152,30 @@ if current_platform.is_npu():
             num_warps=1,
             num_stages=3,
         )._init_handles()
+    _SPLIT_ROW_TILES = (1, 8, 32)
     for _kernel in _SPLIT_KERNELS:
-        _kernel.warmup(
-            mixed_qkv=_BF16,
-            z=_BF16,
-            b=_BF16,
-            a=_BF16,
-            mixed_qkvz=_BF16,
-            mixed_ba=_BF16,
-            num_heads_qk=2,
-            num_heads_v=4,
-            total_rows=3,
-            rows_per_vec=3,
-            qkvz_row_stride=1024,
-            ba_row_stride=8,
-            qkv_row_stride=768,
-            z_row_stride=512,
-            ba_out_row_stride=4,
-            HEAD_QK=128,
-            HEAD_V=128,
-            ROWS_PER_ITER=1,
-            grid=(1, 1),
-        )._init_handles()
+        for _rows_per_iter in _SPLIT_ROW_TILES:
+            _kernel.warmup(
+                mixed_qkv=_BF16,
+                z=_BF16,
+                b=_BF16,
+                a=_BF16,
+                mixed_qkvz=_BF16,
+                mixed_ba=_BF16,
+                num_heads_qk=2,
+                num_heads_v=4,
+                total_rows=3,
+                rows_per_vec=3,
+                qkvz_row_stride=1024,
+                ba_row_stride=8,
+                qkv_row_stride=768,
+                z_row_stride=512,
+                ba_out_row_stride=4,
+                HEAD_QK=128,
+                HEAD_V=128,
+                ROWS_PER_ITER=_rows_per_iter,
+                grid=(1, 1),
+            )._init_handles()
 
     def _check_tensor(tensor: torch.Tensor, name: str, dtype: torch.dtype, *, contiguous: bool = True) -> None:
         if tensor.device.type != "npu" or tensor.device.index != torch.npu.current_device():
@@ -417,6 +419,13 @@ if current_platform.is_npu():
         b = mixed_ba.new_empty(size=(tokens, num_heads_v))
         a = torch.empty_like(input=b)
         grid_size = min(_NUM_VECTOR_CORES, tokens)
+        rows_per_vec = triton.cdiv(x=tokens, y=grid_size)
+        if rows_per_vec >= 32:
+            rows_per_iter = 32
+        elif rows_per_vec >= 8:
+            rows_per_iter = 8
+        else:
+            rows_per_iter = 1
         _SPLIT_KERNELS[ratio - 1][(grid_size, 1)](
             mixed_qkv=mixed_qkv,
             z=z,
@@ -427,7 +436,7 @@ if current_platform.is_npu():
             num_heads_qk=num_heads_qk,
             num_heads_v=num_heads_v,
             total_rows=tokens,
-            rows_per_vec=triton.cdiv(x=tokens, y=grid_size),
+            rows_per_vec=rows_per_vec,
             qkvz_row_stride=qkv_width + z_width,
             ba_row_stride=num_heads_v * 2,
             qkv_row_stride=qkv_width,
@@ -435,6 +444,6 @@ if current_platform.is_npu():
             ba_out_row_stride=num_heads_v,
             HEAD_QK=128,
             HEAD_V=128,
-            ROWS_PER_ITER=1,
+            ROWS_PER_ITER=rows_per_iter,
         )
         return mixed_qkv, z, b, a
