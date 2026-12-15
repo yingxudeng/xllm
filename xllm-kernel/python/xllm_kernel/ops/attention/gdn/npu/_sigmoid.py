@@ -69,26 +69,26 @@ def _fused_sigmoid_gating_delta_rule_update_kernel(
     p_b = b + bos * HV + i_hv
     p_a = a + bos * HV + i_hv
     p_o = o + ((i_k * all_tokens + bos) * HV + i_hv) * V + o_v
-    p_A_log = A_log + i_hv
-    p_dt_bias = dt_bias + i_hv
+    dt_bias_val = tl.load(dt_bias + i_hv).to(tl.float32)
+    neg_exp_a_log = -tl.exp(tl.load(A_log + i_hv).to(tl.float32))
     mask_k = o_k < K
     mask_v = o_v < V
     mask_h = mask_k[:, None] & mask_v[None, :]
     state_idx = tl.load(h0_indices + i_n).to(tl.int64)
-    safe_state_idx = tl.where(state_idx < 0, 0, state_idx)
+    has_state = state_idx >= 0
+    safe_state_idx = tl.where(has_state, state_idx, 0)
     p_h0 = h0_source + safe_state_idx * HV * K * V + i_hv * K * V + o_k[:, None] * V + o_v[None, :]
-    b_h = tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
-    b_h = tl.where(state_idx < 0, tl.zeros_like(b_h), b_h)
+    b_h = tl.load(p_h0, mask=mask_h & has_state, other=0).to(tl.float32)
     for i_t in range(0, seq_len):
         b_q = tl.load(p_q + i_t * H * K, mask=mask_k, other=0).to(tl.float32)
         b_k = tl.load(p_k + i_t * H * K, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v + i_t * HV * V, mask=mask_v, other=0).to(tl.float32)
         b_b = tl.load(p_b + i_t * HV).to(tl.float32)
         b_a = tl.load(p_a + i_t * HV).to(tl.float32)
-        x = b_a + tl.load(p_dt_bias).to(tl.float32)
+        x = b_a + dt_bias_val
         beta_x = softplus_beta * x
         softplus_x = tl.where(beta_x <= softplus_threshold, 1.0 / softplus_beta * tl.log(1.0 + tl.exp(beta_x)), x)
-        b_g = -tl.exp(tl.load(p_A_log).to(tl.float32)) * softplus_x
+        b_g = neg_exp_a_log * softplus_x
         b_beta = 1.0 / (1.0 + tl.exp(-b_b))
         if USE_QK_L2NORM_IN_KERNEL:
             b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-06)
@@ -100,6 +100,5 @@ def _fused_sigmoid_gating_delta_rule_update_kernel(
         b_h += b_k[:, None] * b_v[None, :]
         b_o = tl.sum(b_h * b_q[:, None], 0)
         tl.store(p_o + i_t * HV * V, b_o.to(p_o.dtype.element_ty), mask=mask_v)
-    if state_idx >= 0:
-        p_h0 = h0_source + state_idx * HV * K * V + i_hv * K * V + o_k[:, None] * V + o_v[None, :]
+    if has_state:
         tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
