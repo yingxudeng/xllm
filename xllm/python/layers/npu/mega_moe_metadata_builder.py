@@ -40,6 +40,7 @@ class TokenOwnerMegaMoeMetadataBuilder:
         self._hidden_size = cfg.hidden_size
         self._top_k = cfg.num_experts_per_tok
         self._token_limit = min(MEGA_MOE_MAX_TOKENS, cfg.mega_moe_num_max_tokens_per_rank)
+        self._non_owner_cache: dict[tuple[torch.device, int], MegaMoeMetadata] = {}
 
     def bind_layer_caches(self, layer_caches: list[LayerCache]) -> None:
         del layer_caches
@@ -106,29 +107,33 @@ class TokenOwnerMegaMoeMetadataBuilder:
         if token_capacity > self._token_limit:
             return MegaMoeMetadata(None)
 
-        if self._is_token_owner and graph_mask is not None:
+        if not self._is_token_owner:
+            cache_key = (device, token_capacity)
+            cached = self._non_owner_cache.get(cache_key)
+            if cached is None:
+                with torch.inference_mode(False):
+                    active_token_mask = torch.zeros(token_capacity, dtype=torch.int8, device=device)
+                    # Every non-owner TP rank participates with one immutable dummy.
+                    active_token_mask[0] = 1
+                    cached = MegaMoeMetadata(
+                        active_token_mask=active_token_mask,
+                        dummy_input=torch.zeros(token_capacity, self._hidden_size, dtype=torch.bfloat16, device=device),
+                        dummy_topk_weights=torch.full(
+                            (token_capacity, self._top_k), 1.0 / self._top_k, dtype=torch.float32, device=device
+                        ),
+                        dummy_topk_ids=(
+                            torch.arange(self._top_k, dtype=torch.int32, device=device)
+                            .expand(token_capacity, self._top_k)
+                            .contiguous()
+                        ),
+                    )
+                self._non_owner_cache[cache_key] = cached
+            return cached
+
+        if graph_mask is not None:
             # The runner refreshes this fixed storage before graph replay.
             active_token_mask = graph_mask.narrow(0, self._dp_rank * token_capacity, token_capacity)
         else:
             active_token_mask = torch.zeros(token_capacity, dtype=torch.int8, device=device)
-            if self._is_token_owner:
-                active_token_mask[: input_batch.query_start_loc[-1]].fill_(1)
-            else:
-                # Every non-owner TP rank participates with one immutable dummy.
-                active_token_mask[0] = 1
-
-        if self._is_token_owner:
-            return MegaMoeMetadata(active_token_mask)
-
-        return MegaMoeMetadata(
-            active_token_mask=active_token_mask,
-            dummy_input=torch.zeros(token_capacity, self._hidden_size, dtype=torch.bfloat16, device=device),
-            dummy_topk_weights=torch.full(
-                (token_capacity, self._top_k), 1.0 / self._top_k, dtype=torch.float32, device=device
-            ),
-            dummy_topk_ids=(
-                torch.arange(self._top_k, dtype=torch.int32, device=device)
-                .expand(token_capacity, self._top_k)
-                .contiguous()
-            ),
-        )
+            active_token_mask[: input_batch.query_start_loc[-1]].fill_(1)
+        return MegaMoeMetadata(active_token_mask)
