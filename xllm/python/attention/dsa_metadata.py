@@ -161,25 +161,53 @@ def build_cache_specs(
     return caches_info, [DSAGroupInfo(*group_key) for group_key in groups]
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedRingWritePlan:
+    """Keep the source slot tensor alive so its id cannot be recycled mid-step."""
+
+    slots_ref: torch.Tensor
+    dedup_slots: torch.Tensor
+    rows: torch.Tensor
+
+
+def _build_last_ring_write_plan(
+    slots: torch.Tensor, *, slot_capacity: int | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    slots_flat = slots.reshape(-1)
+    if slots_flat.numel() <= 1:
+        keep = slots_flat >= 0
+        rows = keep.nonzero(as_tuple=False).reshape(-1)
+        return slots_flat.index_select(0, rows), rows
+    # NPU integer sorting falls back to AI CPU; these slots, including -1, are exact in FP32.
+    sort_slots = slots_flat
+    if slots_flat.device.type == "npu" and slot_capacity is not None and 0 < slot_capacity <= 2**24:
+        sort_slots = slots_flat.to(torch.float32)
+    sorted_vals, order = torch.sort(sort_slots, stable=True)
+    keep = sorted_vals >= 0
+    keep[:-1] &= sorted_vals[:-1] != sorted_vals[1:]
+    rows = order[keep]
+    return slots_flat.index_select(0, rows), rows
+
+
 def last_ring_writes(
     slots: torch.Tensor, values: torch.Tensor, *, slot_capacity: int | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    slots = slots.reshape(-1)
-    if slots.numel() != values.size(0):
+    slots_flat = slots.reshape(-1)
+    if slots_flat.numel() != values.size(0):
         raise ValueError("cache slot and value row counts must match")
-    if slots.numel() <= 1:
-        keep = slots >= 0
-        return slots[keep], values[keep]
-    # NPU integer sorting falls back to AI CPU; these slots, including -1, are exact in FP32.
-    sort_slots = slots
-    if slots.device.type == "npu" and slot_capacity is not None and 0 < slot_capacity <= 2**24:
-        sort_slots = slots.to(torch.float32)
-    order = torch.argsort(sort_slots, stable=True)
-    sorted_slots = slots[order]
-    keep = sorted_slots >= 0
-    keep[:-1] &= sorted_slots[:-1] != sorted_slots[1:]
-    rows = order[keep]
-    return slots[rows], values[rows]
+    from xllm.python.model_executor.forward_context import get_forward_context_or_none
+
+    ctx = get_forward_context_or_none()
+    if ctx is not None:
+        cache_key = (_CachedRingWritePlan, id(slots), slots._version, slot_capacity)
+        cached = ctx.layer_shared_cache.get(cache_key)
+        if isinstance(cached, _CachedRingWritePlan):
+            return cached.dedup_slots, values.index_select(0, cached.rows)
+        dedup_slots, rows = _build_last_ring_write_plan(slots, slot_capacity=slot_capacity)
+        ctx.layer_shared_cache[cache_key] = _CachedRingWritePlan(slots, dedup_slots, rows)
+        return dedup_slots, values.index_select(0, rows)
+    dedup_slots, rows = _build_last_ring_write_plan(slots, slot_capacity=slot_capacity)
+    return dedup_slots, values.index_select(0, rows)
 
 
 def build_deepseek_v41_cache_config(
