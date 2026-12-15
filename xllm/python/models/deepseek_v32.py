@@ -1412,26 +1412,42 @@ class DeepseekV3Indexer(nn.Module):
             # xLLM stores one index key per source token.
             cmp_ratio = 1
 
+            scaled_weights = None
             if pad_heads:
-                # Zero-padding query heads and their weights preserves the scores.
-                q = torch.cat(
-                    [q, torch.zeros((q.size(0), pad_heads, q.size(2)), dtype=q.dtype, device=q.device)],
-                    dim=1,
-                )
-                q_scale = torch.cat(
-                    [q_scale, torch.zeros((q_scale.size(0), pad_heads), dtype=q_scale.dtype, device=q_scale.device)],
-                    dim=1,
-                )
-                weights = torch.cat(
-                    [weights, torch.zeros((weights.size(0), pad_heads), dtype=weights.dtype, device=weights.device)],
-                    dim=1,
-                )
+                if q.device.type == "npu":
+                    from xllm.python.kernels_npu.triton.indexer_pad_scale import fused_pad_indexer_inputs
+
+                    padded = fused_pad_indexer_inputs(q, q_scale, weights, required_q_heads, weight_scale)
+                    if padded is not None:
+                        q, q_scale, scaled_weights = padded
+                if scaled_weights is None:
+                    # Zero-padding query heads and their weights preserves the scores.
+                    q = torch.cat(
+                        [q, torch.zeros((q.size(0), pad_heads, q.size(2)), dtype=q.dtype, device=q.device)],
+                        dim=1,
+                    )
+                    q_scale = torch.cat(
+                        [
+                            q_scale,
+                            torch.zeros((q_scale.size(0), pad_heads), dtype=q_scale.dtype, device=q_scale.device),
+                        ],
+                        dim=1,
+                    )
+                    weights = torch.cat(
+                        [
+                            weights,
+                            torch.zeros((weights.size(0), pad_heads), dtype=weights.dtype, device=weights.device),
+                        ],
+                        dim=1,
+                    )
+            if scaled_weights is None:
+                scaled_weights = (weights * weight_scale).to(torch.float16)
 
             qli_metadata = ctx.get_quant_indexer_metadata(required_q_heads, self.head_dim, self.topk, cmp_ratio)
             topk = kernels.quant_lightning_indexer(
                 q,
                 index_cache,
-                (weights * weight_scale).to(torch.float16),
+                scaled_weights,
                 q_scale,
                 index_cache_scale,
                 qli_metadata,
