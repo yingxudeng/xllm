@@ -1513,12 +1513,94 @@ class Glm5NextExperts(nn.Module):
             return self._forward_graph_friendly(hidden_states, top_k_index, top_k_weights)
         return self._forward_eager(hidden_states, top_k_index, top_k_weights)
 
+    def _can_use_npu_grouped_matmul(self, hidden_states: torch.Tensor) -> bool:
+        return (
+            torch_npu is not None
+            and not torch.is_grad_enabled()
+            and hidden_states.device.type == "npu"
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and self.gate_up_proj.dtype == hidden_states.dtype
+            and self.down_proj.dtype == hidden_states.dtype
+            and not self.gate_up_proj.requires_grad
+            and not self.down_proj.requires_grad
+            and hasattr(torch_npu, "npu_moe_init_routing_v2")
+            and hasattr(torch_npu, "npu_grouped_matmul")
+            and hasattr(torch_npu, "npu_moe_token_unpermute")
+        )
+
+    def _forward_npu_grouped(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        n_tokens, topk = top_k_index.shape
+        if n_tokens == 0:
+            return torch.empty_like(hidden_states)
+        expanded_hidden, expanded_row_idx, group_list, _ = torch_npu.npu_moe_init_routing_v2(
+            hidden_states,
+            top_k_index.to(torch.int32),
+            scale=None,
+            active_num=n_tokens * topk,
+            expert_num=self.num_experts,
+            expert_tokens_num_type=1,
+            expert_tokens_num_flag=True,
+            active_expert_range=[self.local_expert_start, self.local_expert_end],
+            quant_mode=-1,
+        )
+        group_list = group_list[: self.num_local_experts]
+        gate_up = torch_npu.npu_grouped_matmul(
+            [expanded_hidden],
+            [self.gate_up_proj.transpose(-1, -2)],
+            bias=None,
+            group_list=group_list,
+            split_item=2,
+            group_type=0,
+            group_list_type=1,
+            output_dtype=hidden_states.dtype,
+        )[0]
+        if 0.0 < self.swiglu_limit < 1_000_000.0 and hasattr(torch_npu, "npu_clipped_swiglu"):
+            activated = torch_npu.npu_clipped_swiglu(
+                gate_up.float(),
+                dim=-1,
+                alpha=1.0,
+                limit=self.swiglu_limit,
+                bias=0.0,
+                interleaved=False,
+            ).to(hidden_states.dtype)
+        else:
+            gate, up = gate_up.chunk(2, dim=-1)
+            gate = gate.clamp(min=None, max=self.swiglu_limit)
+            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
+            activated = F.silu(gate) * up
+        expert_out = torch_npu.npu_grouped_matmul(
+            [activated],
+            [self.down_proj.transpose(-1, -2)],
+            bias=None,
+            group_list=group_list,
+            split_item=2,
+            group_type=0,
+            group_list_type=1,
+            output_dtype=hidden_states.dtype,
+        )[0]
+        weights = top_k_weights.float()
+        if self.num_local_experts != self.num_experts:
+            local_mask = (top_k_index >= self.local_expert_start) & (top_k_index < self.local_expert_end)
+            weights = weights * local_mask
+        return torch_npu.npu_moe_token_unpermute(
+            permuted_tokens=expert_out,
+            sorted_indices=expanded_row_idx,
+            probs=weights,
+        )
+
     def _forward_eager(
         self,
         hidden_states: torch.Tensor,
         top_k_index: torch.Tensor,
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
+        if self._can_use_npu_grouped_matmul(hidden_states):
+            return self._forward_npu_grouped(hidden_states, top_k_index, top_k_weights)
         n_tokens, topk = top_k_index.shape
         hidden = hidden_states.shape[-1]
         final_f32 = torch.zeros(n_tokens, topk, hidden, dtype=torch.float32, device=hidden_states.device)
