@@ -152,6 +152,7 @@ class AclGraphEntry:
         "eplb",
         "layer_shared_cache",
         "is_padding",
+        "is_padding_real_tokens",
         "replay_logged",
     )
 
@@ -162,6 +163,7 @@ class AclGraphEntry:
         self.slot = 0
         self.eplb: EplbRuntimeState | None = None
         self.is_padding: torch.Tensor | None = None
+        self.is_padding_real_tokens: int = -1
         self.layer_shared_cache: dict[object, object] = {}
 
 
@@ -180,15 +182,23 @@ class AclGraphRunner(BaseRunner):
             return
         if input_batch is None:
             raise RuntimeError("execution metadata builders require upstream InputBatch metadata")
+        token_capacity = entry.static_input_ids.numel()
         is_padding = entry.is_padding
         if is_padding is None:
             with torch.inference_mode(False):
-                is_padding = torch.empty(
-                    entry.static_input_ids.numel(), dtype=torch.bool, device=entry.static_input_ids.device
-                )
+                is_padding = torch.empty(token_capacity, dtype=torch.bool, device=entry.static_input_ids.device)
             entry.is_padding = is_padding
-        is_padding.fill_(True)
-        is_padding[: input_batch.query_start_loc[input_batch.num_reqs]].fill_(False)
+            entry.is_padding_real_tokens = -1
+        real_tokens = int(input_batch.query_start_loc[input_batch.num_reqs])
+        if entry.is_padding_real_tokens != real_tokens:
+            if real_tokens >= token_capacity:
+                is_padding.fill_(False)
+            elif real_tokens <= 0:
+                is_padding.fill_(True)
+            else:
+                is_padding.fill_(True)
+                is_padding[:real_tokens].fill_(False)
+            entry.is_padding_real_tokens = real_tokens
         graph_input_batch = input_batch.bind_graph_inputs(
             entry.static_input_ids,
             entry.static_positions,
@@ -221,11 +231,17 @@ class AclGraphRunner(BaseRunner):
             )
         if token_counts == getattr(entry, "mega_moe_token_counts", None):
             return
-        mask.zero_()
-        for rank, count in enumerate(token_counts):
-            if count:
-                start = rank * padded_batch_size
-                mask[start : start + count].fill_(1)
+        filled = False
+        if dp_size >= 2 and mask.device.type in ("npu", "privateuseone"):
+            from xllm.python.kernels_npu.triton.acl_graph_dp_masks import fill_mega_moe_token_mask_npu
+
+            filled = fill_mega_moe_token_mask_npu(mask, token_counts, padded_batch_size)
+        if not filled:
+            mask.zero_()
+            for rank, count in enumerate(token_counts):
+                if count:
+                    start = rank * padded_batch_size
+                    mask[start : start + count].fill_(1)
         entry.mega_moe_token_counts = token_counts
 
     def _prepare_graph_eplb_state(
@@ -266,10 +282,11 @@ class AclGraphRunner(BaseRunner):
             return
         source = cast("torch.Tensor", source_mask).reshape(-1)
         source_size = source.numel()
-        destination.zero_()
         if self.dp_size == 1:
             if source_size > entry.batch_size:
                 raise RuntimeError("EPLB decode mask exceeds graph bucket capacity")
+            if source_size < entry.batch_size:
+                destination.zero_()
             destination[:source_size].copy_(source)
             return
 
@@ -282,6 +299,12 @@ class AclGraphRunner(BaseRunner):
             )
         if source_size != sum(raw_counts):
             raise RuntimeError("EPLB decode mask does not match DP token counts")
+        if self.dp_size >= 4 and destination.device.type in ("npu", "privateuseone"):
+            from xllm.python.kernels_npu.triton.acl_graph_dp_masks import scatter_eplb_decode_mask_npu
+
+            if scatter_eplb_decode_mask_npu(destination, source, raw_counts, entry.batch_size):
+                return
+        destination.zero_()
         source_begin = 0
         for rank, count in enumerate(raw_counts):
             destination_begin = rank * entry.batch_size
