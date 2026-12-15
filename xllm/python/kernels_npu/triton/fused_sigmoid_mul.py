@@ -34,10 +34,10 @@ import torch
 import triton
 import triton.language as tl
 
-_ELEM_BLOCK_SIZE = 2048
+_ELEM_BLOCK_SIZE = 8192
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def _fused_sigmoid_mul_kernel(
     x_ptr,
     gate_ptr,
@@ -47,10 +47,14 @@ def _fused_sigmoid_mul_kernel(
 ):
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
-    block_start = pid * BLOCK_SIZE
+    total_blocks = (n_elements + BLOCK_SIZE - 1) // BLOCK_SIZE
+    blocks_per_prog = (total_blocks + num_programs - 1) // num_programs
+    block_start = pid * blocks_per_prog
+    block_end = tl.minimum(block_start + blocks_per_prog, total_blocks)
+    offs = tl.arange(0, BLOCK_SIZE)
 
-    for offset in tl.range(block_start, n_elements, num_programs * BLOCK_SIZE):
-        idx = offset + tl.arange(0, BLOCK_SIZE)
+    for block_idx in range(block_start, block_end):
+        idx = block_idx * BLOCK_SIZE + offs
         mask = idx < n_elements
         x = tl.load(x_ptr + idx, mask=mask).to(tl.float32)
         g = tl.load(gate_ptr + idx, mask=mask).to(tl.float32)
