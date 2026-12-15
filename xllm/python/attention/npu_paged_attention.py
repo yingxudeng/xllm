@@ -1508,6 +1508,22 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
             block_table = self._segment_block_table(block_table, cp_context)
         return materialized_cache, materialized_scale, block_table
 
+    @staticmethod
+    def _triton_materialize_sfa_pages_fn():
+        fn = getattr(NpuPagedAttentionBackend, "_cached_triton_materialize_sfa_pages", None)
+        if fn is None and not getattr(NpuPagedAttentionBackend, "_loaded_triton_materialize_sfa_pages", False):
+            try:
+                from xllm.python.kernels_npu.triton.sfa_materialize_pages import (
+                    triton_materialize_sfa_pages,
+                )
+
+                fn = triton_materialize_sfa_pages
+            except Exception:
+                fn = None
+            NpuPagedAttentionBackend._cached_triton_materialize_sfa_pages = fn
+            NpuPagedAttentionBackend._loaded_triton_materialize_sfa_pages = True
+        return fn
+
     def _materialize_sfa_layout(
         self,
         nope_cache: torch.Tensor,
@@ -1516,6 +1532,21 @@ class NpuPagedAttentionBackend(KdaLinearAttentionMixin, AttentionBackend):
         layout = self._sfa_page_layout
         if layout is None:
             raise RuntimeError("SFA cache layout was not prepared")
+        triton_fn = self._triton_materialize_sfa_pages_fn()
+        materialized = (
+            triton_fn(
+                nope_cache,
+                rope_cache,
+                layout.source_page_ids,
+                layout.target_page_ids,
+                layout.page_count,
+            )
+            if triton_fn is not None
+            else None
+        )
+        if materialized is not None:
+            target_nope, target_rope = materialized
+            return target_nope, target_rope, layout.block_table
         target_nope = nope_cache.new_zeros((layout.page_count, *nope_cache.shape[1:]))
         target_rope = rope_cache.new_zeros((layout.page_count, *rope_cache.shape[1:]))
         target_nope.index_copy_(
