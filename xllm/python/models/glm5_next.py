@@ -933,10 +933,37 @@ class Glm5NextIndexer(nn.Module):
 
         group_budget = self.topk // self.index_kpool
         select_k = min(group_budget, pool_scores.shape[-1])
+        output_width = self.topk + (self.index_kpool - 1 if self.index_kpool_always_select_tail else 0)
         if select_k == 0:
             topk_indices = torch.empty(batch_size, seq_len, 0, dtype=torch.long, device=device)
         else:
             selected = pool_scores.topk(select_k, dim=-1).indices
+            if device.type == "npu":
+                from xllm.python.kernels_npu.triton.kpool_expand_filter import (
+                    can_use_triton_kpool_expand_filter,
+                    triton_kpool_expand_filter,
+                )
+
+                if can_use_triton_kpool_expand_filter(
+                    device,
+                    select_k,
+                    kv_len,
+                    output_width,
+                    self.index_kpool,
+                    append_unscored_tail,
+                ):
+                    return triton_kpool_expand_filter(
+                        selected,
+                        candidate_valid,
+                        pool_indices,
+                        key_valid,
+                        q_pos,
+                        attention_mask,
+                        kv_len,
+                        output_width,
+                        self.index_kpool,
+                        append_unscored_tail,
+                    )
             selected_valid = candidate_valid.gather(-1, selected)
             # AICore-native gather replaces fancy indexing
             # pool_indices[batch_pool_idx, selected] which falls back to
@@ -968,7 +995,6 @@ class Glm5NextIndexer(nn.Module):
 
         if append_unscored_tail:
             topk_indices = append_causal_tail(topk_indices, q_pos, self.index_kpool)
-        output_width = self.topk + (self.index_kpool - 1 if self.index_kpool_always_select_tail else 0)
         if topk_indices.shape[-1] < output_width:
             topk_indices = F.pad(topk_indices, (0, output_width - topk_indices.shape[-1]), value=-1)
         topk_indices = topk_indices[..., :output_width]
