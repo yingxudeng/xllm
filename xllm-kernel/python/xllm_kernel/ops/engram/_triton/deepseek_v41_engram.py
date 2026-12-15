@@ -291,6 +291,69 @@ def _lookup_kernel(
     tl.store(Out + row * WIDTH + col, (value * scale_value).to(tl.bfloat16), valid_col)
 
 
+_NUM_VECTOR_CORES = 48
+
+
+def _is_graph_capturing() -> bool:
+    npu = getattr(torch, "npu", None)
+    fn = getattr(npu, "is_current_stream_capturing", None)
+    return bool(fn is not None and fn())
+
+
+@triton.jit(do_not_specialize=["total_rows", "index_stride_token"])
+def _lookup_persistent_kernel(
+    Indices,
+    Weight,
+    Scale,
+    Out,
+    total_rows,
+    index_stride_token,
+    INDEX_STRIDE_HEAD: tl.constexpr,
+    HEAD_START: tl.constexpr,
+    HEADS: tl.constexpr,
+    LOCAL_HEADS: tl.constexpr,
+    START: tl.constexpr,
+    END: tl.constexpr,
+    WIDTH: tl.constexpr,
+    QUANT_BLOCK: tl.constexpr,
+    HOST: tl.constexpr,
+    E8M0: tl.constexpr,
+) -> None:
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    if HOST:
+        weight = tl.load(Weight).to(tl.pointer_type(tl.int8))
+        if E8M0:
+            scale = tl.load(Scale).to(tl.pointer_type(tl.uint8))
+        else:
+            scale = tl.load(Scale).to(tl.pointer_type(tl.float32))
+    else:
+        weight = Weight
+        scale = Scale
+
+    num_groups: tl.constexpr = WIDTH // QUANT_BLOCK
+    grp_idx = tl.arange(0, num_groups)
+    col = tl.arange(0, WIDTH)
+
+    rows_per_prog = (total_rows + num_progs - 1) // num_progs
+    row_start = pid * rows_per_prog
+    row_end = tl.minimum(row_start + rows_per_prog, total_rows)
+    for row in range(row_start, row_end):
+        token = row // LOCAL_HEADS
+        head = HEAD_START + row % LOCAL_HEADS
+        index = tl.load(Indices + token * index_stride_token + head * INDEX_STRIDE_HEAD, head < HEADS, -1)
+        owned = (index >= START) & (index < END)
+        local = tl.where(owned, index.to(tl.int64) - START, 0)
+        value = tl.load(weight + local * WIDTH + col, owned, 0).to(tl.float32)
+        scale_value = tl.load(scale + local * num_groups + grp_idx, owned, 0)
+        if E8M0:
+            bits = scale_value.to(tl.int32) << 23
+            bits = tl.where(scale_value == 0, 0x00400000, bits)
+            scale_value = bits.to(tl.float32, bitcast=True)
+        out_2d = (tl.reshape(value, (num_groups, QUANT_BLOCK)) * scale_value[:, None]).to(tl.bfloat16)
+        tl.store(Out + row * WIDTH + col, tl.reshape(out_2d, (WIDTH,)))
+
+
 def lookup_int8(
     indices: torch.Tensor,
     weight: torch.Tensor,
@@ -307,24 +370,51 @@ def lookup_int8(
 ) -> torch.Tensor:
     output = torch.empty((indices.size(0), local_heads, width), dtype=torch.bfloat16, device=indices.device)
     if output.numel():
-        _lookup_kernel[(indices.size(0) * local_heads,)](
-            indices,
-            weight,
-            scale,
-            output,
-            indices.stride(0),
-            indices.stride(1),
-            head_start,
-            indices.size(1),
-            local_heads,
-            vocab_start,
-            vocab_end,
-            width,
-            triton.next_power_of_2(width),
-            quant_block,
-            mapped_host,
-            e8m0,
+        total_rows = indices.size(0) * local_heads
+        use_persistent = (
+            width == triton.next_power_of_2(width)
+            and width % quant_block == 0
+            and (total_rows >= 768 or (total_rows >= 512 and _is_graph_capturing()))
         )
+        if use_persistent:
+            grid = min(_NUM_VECTOR_CORES, total_rows)
+            _lookup_persistent_kernel[(grid,)](
+                indices,
+                weight,
+                scale,
+                output,
+                total_rows,
+                indices.stride(0),
+                indices.stride(1),
+                head_start,
+                indices.size(1),
+                local_heads,
+                vocab_start,
+                vocab_end,
+                width,
+                quant_block,
+                mapped_host,
+                e8m0,
+            )
+        else:
+            _lookup_kernel[(total_rows,)](
+                indices,
+                weight,
+                scale,
+                output,
+                indices.stride(0),
+                indices.stride(1),
+                head_start,
+                indices.size(1),
+                local_heads,
+                vocab_start,
+                vocab_end,
+                width,
+                triton.next_power_of_2(width),
+                quant_block,
+                mapped_host,
+                e8m0,
+            )
     return output
 
 
@@ -366,6 +456,56 @@ def _engram_gate_kernel(
     tl.store(output + offset, previous + gate * value, keep)
 
 
+@triton.jit(do_not_specialize=["tokens"])
+def _engram_gate_persistent_kernel(
+    residual,
+    gate_hidden,
+    projected,
+    query_weight,
+    key_weight,
+    mask,
+    output,
+    tokens,
+    EPS: tl.constexpr,
+    CLAMP: tl.constexpr,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    head = pid % HEADS
+    group_id = pid // HEADS
+    num_groups = num_progs // HEADS
+    if group_id >= num_groups:
+        return
+    col = tl.arange(0, TILE)
+    keep = col < DIM
+    qw = tl.load(query_weight + head * DIM + col, keep, 0).to(tl.float32)
+    kw = tl.load(key_weight + head * DIM + col, keep, 0).to(tl.float32)
+    inv_sqrt_dim: tl.constexpr = DIM**-0.5
+
+    tokens_per_group = (tokens + num_groups - 1) // num_groups
+    t_start = group_id * tokens_per_group
+    t_end = tl.minimum(t_start + tokens_per_group, tokens)
+    for token in range(t_start, t_end):
+        row = token * HEADS + head
+        offset = row * DIM + col
+        base = token * (HEADS + 1) * DIM
+        hidden = tl.load(gate_hidden + offset, keep, 0).to(tl.float32)
+        key = tl.load(projected + base + head * DIM + col, keep, 0).to(tl.float32)
+        dot = tl.sum(((hidden * qw) * kw) * key, axis=0)
+        hidden_rms = tl.rsqrt(tl.sum(hidden * hidden, axis=0) / DIM + EPS)
+        key_rms = tl.rsqrt(tl.sum(key * key, axis=0) / DIM + EPS)
+        score = ((dot * hidden_rms) * key_rms) * inv_sqrt_dim
+        magnitude = tl.sqrt(tl.maximum(tl.abs(score), CLAMP))
+        gate = tl.sigmoid(tl.where(score < 0, -magnitude, magnitude))
+        gate = tl.where(tl.load(mask + token).to(tl.int1), gate, 0.0)
+        value = tl.load(projected + base + HEADS * DIM + col, keep, 0).to(tl.float32)
+        previous = tl.load(residual + offset, keep, 0).to(tl.float32)
+        tl.store(output + offset, previous + gate * value, keep)
+
+
 def engram_gate(
     residual: torch.Tensor,
     gate_hidden: torch.Tensor,
@@ -378,19 +518,38 @@ def engram_gate(
 ) -> torch.Tensor:
     tokens, heads, dim = residual.shape
     output = torch.empty_like(residual)
-    _engram_gate_kernel[(tokens * heads,)](
-        residual,
-        gate_hidden,
-        projected,
-        query_weight,
-        key_weight,
-        mask,
-        output,
-        eps,
-        clamp,
-        heads,
-        dim,
-        triton.next_power_of_2(dim),
-        enable_fp_fusion=False,
-    )
+    if tokens >= 128 and 1 <= heads <= _NUM_VECTOR_CORES:
+        groups = min(_NUM_VECTOR_CORES // heads, tokens)
+        _engram_gate_persistent_kernel[(groups * heads,)](
+            residual,
+            gate_hidden,
+            projected,
+            query_weight,
+            key_weight,
+            mask,
+            output,
+            tokens,
+            eps,
+            clamp,
+            heads,
+            dim,
+            triton.next_power_of_2(dim),
+            enable_fp_fusion=False,
+        )
+    else:
+        _engram_gate_kernel[(tokens * heads,)](
+            residual,
+            gate_hidden,
+            projected,
+            query_weight,
+            key_weight,
+            mask,
+            output,
+            eps,
+            clamp,
+            heads,
+            dim,
+            triton.next_power_of_2(dim),
+            enable_fp_fusion=False,
+        )
     return output
