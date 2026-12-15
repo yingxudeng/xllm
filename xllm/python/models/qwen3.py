@@ -124,6 +124,25 @@ class Qwen3Config:
         )
 
 
+_TRITON_QWEN3_QKV_QKNORM_MROPE: Any = None
+_TRITON_QWEN3_QKV_QKNORM_MROPE_LOADED = False
+
+
+def _load_triton_qwen3_qkv_qknorm_mrope() -> Any:
+    global _TRITON_QWEN3_QKV_QKNORM_MROPE, _TRITON_QWEN3_QKV_QKNORM_MROPE_LOADED
+    if not _TRITON_QWEN3_QKV_QKNORM_MROPE_LOADED:
+        try:
+            from xllm.python.kernels_npu.triton.qwen3_mrope_qknorm import (
+                triton_qwen3_qkv_qknorm_mrope,
+            )
+
+            _TRITON_QWEN3_QKV_QKNORM_MROPE = triton_qwen3_qkv_qknorm_mrope
+        except Exception:
+            _TRITON_QWEN3_QKV_QKNORM_MROPE = None
+        _TRITON_QWEN3_QKV_QKNORM_MROPE_LOADED = True
+    return _TRITON_QWEN3_QKV_QKNORM_MROPE
+
+
 class Qwen3Attention(nn.Module):
     qkv_proj: ColumnParallelLinear
     o_proj: RowParallelLinear
@@ -188,33 +207,56 @@ class Qwen3Attention(nn.Module):
         qkv = self.qkv_proj(hidden)
 
         if mrope_section is not None and positions.dim() == 2:
-            # mRoPE prefill: per-head Q/K RMSNorm (same math as the fused
-            # kernel) then kernels.mrope, which does the time/height/width
-            # section combination + rotation in one op.
-            # cos_sin_cache here is the [max_pos, head_dim]=[cos_half|sin_half]
-            # table; q/k stay 2D [N, num_heads*head_dim] as npu_mrope requires.
-            num_tokens = qkv.size(0)
-            q = rms_norm(
-                qkv[:, : self.q_size].reshape(num_tokens * self.num_heads, self.head_dim),
-                self.q_norm.weight,
-                self.q_norm.eps,
-            ).view(num_tokens, self.q_size)
-            k = rms_norm(
-                qkv[:, self.q_size : self.q_size + self.kv_size].reshape(num_tokens * self.num_kv_heads, self.head_dim),
-                self.k_norm.weight,
-                self.k_norm.eps,
-            ).view(num_tokens, self.kv_size)
-            v = qkv[:, self.q_size + self.kv_size :]
-            q, k = kernels.mrope(
-                positions,
-                q,
-                k,
-                cos_sin_cache,
-                self.head_dim,
-                mrope_section=list(mrope_section),
-                rotary_mode="half",
-                cache_mode="interleave",
+            triton_mrope = _load_triton_qwen3_qkv_qknorm_mrope()
+            fused = (
+                triton_mrope(
+                    qkv,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    positions,
+                    cos_sin_cache,
+                    mrope_section,
+                    self.num_heads,
+                    self.num_kv_heads,
+                    self.head_dim,
+                    self.q_norm.eps,
+                    self.k_norm.eps,
+                )
+                if triton_mrope is not None
+                else None
             )
+            if fused is not None:
+                q, k, v = fused
+            else:
+                # mRoPE prefill: per-head Q/K RMSNorm (same math as the fused
+                # kernel) then kernels.mrope, which does the time/height/width
+                # section combination + rotation in one op.
+                # cos_sin_cache here is the [max_pos, head_dim]=[cos_half|sin_half]
+                # table; q/k stay 2D [N, num_heads*head_dim] as npu_mrope requires.
+                num_tokens = qkv.size(0)
+                q = rms_norm(
+                    qkv[:, : self.q_size].reshape(num_tokens * self.num_heads, self.head_dim),
+                    self.q_norm.weight,
+                    self.q_norm.eps,
+                ).view(num_tokens, self.q_size)
+                k = rms_norm(
+                    qkv[:, self.q_size : self.q_size + self.kv_size].reshape(
+                        num_tokens * self.num_kv_heads, self.head_dim
+                    ),
+                    self.k_norm.weight,
+                    self.k_norm.eps,
+                ).view(num_tokens, self.kv_size)
+                v = qkv[:, self.q_size + self.kv_size :]
+                q, k = kernels.mrope(
+                    positions,
+                    q,
+                    k,
+                    cos_sin_cache,
+                    self.head_dim,
+                    mrope_section=list(mrope_section),
+                    rotary_mode="half",
+                    cache_mode="interleave",
+                )
         else:
             q, k, v = kernels.fused_qk_norm_rope(
                 qkv,
