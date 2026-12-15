@@ -66,13 +66,31 @@ class _VideoGeometry:
     patch_width: int
 
     def patchify(self, latent: torch.Tensor) -> torch.Tensor:
-        channels = latent.shape[1]
         ph, pw = self.patch_height, self.patch_width
+        if latent.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.dit_patchify import triton_patchify_2x2
+            except ImportError:
+                triton_patchify_2x2 = None
+            if triton_patchify_2x2 is not None:
+                fused = triton_patchify_2x2(latent, self.latent_frames, self.latent_height, self.latent_width, ph, pw)
+                if fused is not None:
+                    return fused
+        channels = latent.shape[1]
         shape = (1, channels, self.latent_frames, self.latent_height // ph, ph, self.latent_width // pw, pw)
         return latent.reshape(shape).permute(0, 2, 3, 5, 1, 4, 6).reshape(1, -1, channels * ph * pw)
 
     def unpatchify(self, rows: torch.Tensor) -> torch.Tensor:
         ph, pw = self.patch_height, self.patch_width
+        if rows.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.dit_patchify import triton_unpatchify_2x2
+            except ImportError:
+                triton_unpatchify_2x2 = None
+            if triton_unpatchify_2x2 is not None:
+                fused = triton_unpatchify_2x2(rows, self.latent_frames, self.latent_height, self.latent_width, ph, pw)
+                if fused is not None:
+                    return fused
         shape = (1, self.latent_frames, self.latent_height // ph, self.latent_width // pw, -1, ph, pw)
         return (
             rows.reshape(shape)
