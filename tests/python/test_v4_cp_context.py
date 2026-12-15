@@ -77,3 +77,34 @@ def test_gather_restore_uses_uneven_cp_ranks(monkeypatch) -> None:
     assert captured["rank"] == 1
     assert captured["group_name"] == "cp"
     assert result.tolist() == [[0], [1], [2], [3], [4]]
+
+
+def test_single_seq_cp_uses_zero_copy_narrow_and_identity_restore(monkeypatch) -> None:
+    ctx = build_deepseek_v4_cp_context(2, 1, [5], [8])
+    assert ctx is not None
+    assert ctx._local_contiguous_slice == (3, 2)
+    assert ctx._restore_is_identity is True
+    assert ctx.local_row_indices.tolist() == [3, 4]
+    assert ctx.restore_indices.tolist() == [0, 1, 2, 3, 4]
+
+    global_tensor = torch.arange(20, dtype=torch.float32).reshape(5, 4)
+    sharded = ctx.shard_rows(global_tensor)
+    assert torch.equal(sharded, global_tensor.index_select(0, ctx.local_row_indices))
+    # Zero-copy view shares underlying storage with global_tensor.
+    assert sharded.untyped_storage().data_ptr() == global_tensor.untyped_storage().data_ptr()
+
+    gathered_buf = global_tensor.clone()
+    monkeypatch.setattr(
+        "xllm.python.model_executor.v4_cp_context.distributed.all_gather_variable",
+        lambda local, tokens_per_rank, cp_rank, group_name: gathered_buf,
+    )
+    restored = ctx.gather_restore(sharded)
+    assert restored is gathered_buf
+
+    # Multi-sequence batches retain non-identity restore and non-contiguous shard behavior.
+    multi = build_deepseek_v4_cp_context(2, 1, [3, 4], [3, 4])
+    assert multi is not None
+    assert multi._local_contiguous_slice is None
+    assert multi._restore_is_identity is False
+    multi_tensor = torch.arange(28, dtype=torch.float32).reshape(7, 4)
+    assert torch.equal(multi.shard_rows(multi_tensor), multi_tensor.index_select(0, multi.local_row_indices))

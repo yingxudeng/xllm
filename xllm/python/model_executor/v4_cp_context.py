@@ -37,9 +37,18 @@ class DeepseekV4CpContext:
     local_kv_cu_seq_lens: torch.Tensor
     global_q_cu_seq_lens: torch.Tensor
     global_rope_by_ratio: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+    _local_contiguous_slice: tuple[int, int] | None = None
+    _restore_is_identity: bool = False
 
     def shard_rows(self, global_tensor: torch.Tensor) -> torch.Tensor:
-        indices = self.local_row_indices.to(global_tensor.device)
+        if self._local_contiguous_slice is not None:
+            start, length = self._local_contiguous_slice
+            return global_tensor.narrow(0, start, length)
+        indices = (
+            self.local_row_indices
+            if self.local_row_indices.device == global_tensor.device
+            else self.local_row_indices.to(global_tensor.device)
+        )
         return global_tensor.index_select(0, indices)
 
     def gather_restore(self, local_tensor: torch.Tensor) -> torch.Tensor:
@@ -50,7 +59,13 @@ class DeepseekV4CpContext:
             self.cp_rank,
             "cp",
         )
-        restore = self.restore_indices.to(gathered.device)
+        if self._restore_is_identity:
+            return gathered
+        restore = (
+            self.restore_indices
+            if self.restore_indices.device == gathered.device
+            else self.restore_indices.to(gathered.device)
+        )
         return gathered.index_select(0, restore)
 
 
@@ -68,6 +83,38 @@ def build_deepseek_v4_cp_context(
         raise ValueError(
             "DeepSeek-V4 CP expects one kv length per q length: "
             f"{len(global_q_seq_lens)} q vs {len(global_kv_seq_lens)} kv"
+        )
+
+    if len(global_q_seq_lens) == 1:
+        q_len = int(global_q_seq_lens[0])
+        kv_len = int(global_kv_seq_lens[0])
+        if not 0 <= q_len <= kv_len:
+            message = f"DeepSeek-V4 CP expects 0 <= query length <= KV length, got {q_len} and {kv_len}"
+            raise ValueError(message)
+        segment = (q_len + cp_size - 1) // cp_size
+        tokens_per_rank = [
+            min(min(rank * segment, q_len) + segment, q_len) - min(rank * segment, q_len) for rank in range(cp_size)
+        ]
+        if min(tokens_per_rank) == 0:
+            return None
+        local_start = min(cp_rank * segment, q_len)
+        local_len = tokens_per_rank[cp_rank]
+        local_end = local_start + local_len
+        local_q = [local_len]
+        local_kv = [kv_len - q_len + local_end]
+        local_rows = torch.arange(local_start, local_end, dtype=torch.int64, device=device)
+        restore = torch.arange(q_len, dtype=torch.int64, device=device)
+        return DeepseekV4CpContext(
+            cp_rank=cp_rank,
+            local_row_indices=local_rows,
+            restore_indices=restore,
+            tokens_per_rank=tokens_per_rank,
+            local_q_seq_lens=local_q,
+            local_kv_seq_lens=local_kv,
+            local_kv_cu_seq_lens=torch.tensor([0, local_kv[0]], dtype=torch.int32, device=device),
+            global_q_cu_seq_lens=torch.tensor([0, q_len], dtype=torch.int32, device=device),
+            _local_contiguous_slice=(local_start, local_len),
+            _restore_is_identity=True,
         )
 
     rows_by_rank: list[list[int]] = [[] for _ in range(cp_size)]
