@@ -411,26 +411,50 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                 mask_segment = commit_mask[:q_len]
             else:
                 kv_seq, score_seq = layer.compress_kv_score(x_seq)
-                # Pool the groups committed by this forward; a member inside
-                # the chunk reads the fresh projection, one before the chunk
-                # start reads its parked copy from the state ring.
-                member_pos = group_idx.unsqueeze(-1) * ratio + torch.arange(ratio, device=ctx.x.device)
-                in_chunk = (member_pos >= prev_ctx).unsqueeze(-1)
-                member_row = (member_pos - prev_ctx).clamp(0, q_len - 1)
-                if kv_state_flat is not None and score_state_flat is not None:
-                    positions = member_pos.clamp_min(0)
-                    block_table = _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.ori_cache_idx)
-                    block_size = layer_cache.swa.size(1)
-                    parked_slot = (
-                        _cache_slots(block_table, seq, positions, block_size)
-                        if block_table is not None
-                        else positions % block_size
+                # Pool the groups committed by this forward BEFORE a long chunk
+                # wraps its new state onto the same ring slots.
+                block_table = (
+                    _get_layer_cache_tensor(dsa.block_tables, layer_id, mapping.ori_cache_idx)
+                    if kv_state_flat is not None and score_state_flat is not None
+                    else None
+                )
+                block_size = layer_cache.swa.size(1) if layer_cache.swa is not None else 1
+                pooled_cast: torch.Tensor | None = None
+                if kv_seq.device.type == "npu":
+                    from xllm.python.kernels_npu.triton.csa2_compress_pool import (
+                        can_use_triton_csa2_compress_pool,
+                        fused_csa2_compress_pool,
                     )
-                    member_kv = torch.where(in_chunk, kv_seq[member_row], kv_state_flat[parked_slot])
-                    member_score = torch.where(in_chunk, score_seq[member_row], score_state_flat[parked_slot])
-                else:
-                    member_kv = kv_seq[member_row]
-                    member_score = score_seq[member_row]
+
+                    if can_use_triton_csa2_compress_pool(kv_seq, score_seq, ratio, block_size):
+                        pooled_cast = fused_csa2_compress_pool(
+                            kv_seq,
+                            score_seq,
+                            kv_state_flat,
+                            score_state_flat,
+                            block_table[seq] if block_table is not None else None,
+                            prev_ctx,
+                            group_idx,
+                            ratio,
+                            block_size,
+                            ctx.x.dtype,
+                        )
+                if pooled_cast is None:
+                    member_pos = group_idx.unsqueeze(-1) * ratio + torch.arange(ratio, device=ctx.x.device)
+                    in_chunk = (member_pos >= prev_ctx).unsqueeze(-1)
+                    member_row = (member_pos - prev_ctx).clamp(0, q_len - 1)
+                    if kv_state_flat is not None and score_state_flat is not None:
+                        positions = member_pos.clamp_min(0)
+                        parked_slot = (
+                            _cache_slots(block_table, seq, positions, block_size)
+                            if block_table is not None
+                            else positions % block_size
+                        )
+                        member_kv = torch.where(in_chunk, kv_seq[member_row], kv_state_flat[parked_slot])
+                        member_score = torch.where(in_chunk, score_seq[member_row], score_state_flat[parked_slot])
+                    else:
+                        member_kv = kv_seq[member_row]
+                        member_score = score_seq[member_row]
                 # Read old partial-group members before a long chunk wraps
                 # its new state onto the same ring slots.
                 pos = prev_ctx + rows
@@ -449,10 +473,11 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                         park_kv, park_score = kv_seq[park_rows], score_seq[park_rows]
                     scatter_by_slot(kv_state_flat, park_slot, park_kv)
                     scatter_by_slot(score_state_flat, park_slot, park_score)
-                gate = member_score.softmax(dim=1)
-                pooled = (member_kv * gate).sum(dim=1)
+                if pooled_cast is None:
+                    gate = member_score.softmax(dim=1)
+                    pooled_cast = (member_kv * gate).sum(dim=1).to(ctx.x.dtype)
                 # RMSNorm AFTER pooling, BEFORE RoPE.
-                latent_rows.append(layer.compress_rmsnorm(pooled.to(ctx.x.dtype)))
+                latent_rows.append(layer.compress_rmsnorm(pooled_cast))
                 # Garbage rows (beyond this sequence's commit count) keep a
                 # valid non-negative rope position; the slot mask keeps them
                 # unwritten. The lower clamp also catches fully padded rows
