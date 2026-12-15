@@ -71,6 +71,50 @@ def _fused_eh_norm_kernel(
     )
 
 
+_MIN_PERSISTENT_ROWS = 64
+_PERSISTENT_HALF_PROGS = 24
+
+
+@triton.jit
+def _fused_eh_norm_persistent_kernel(
+    embed_ptr,
+    carried_ptr,
+    enorm_weight_ptr,
+    hnorm_weight_ptr,
+    output_ptr,
+    num_rows,
+    stride_embed_row,
+    stride_carried_row,
+    stride_output_row,
+    eps,
+    FEATURE_DIM: tl.constexpr,
+    BLOCK_FEATURE: tl.constexpr,
+    HALF_PROGS: tl.constexpr,
+):
+    """Persistent 48-core split-side RMSNorm loading each norm weight once per core."""
+    pid = tl.program_id(0)
+    side = pid & 1
+    lane = pid >> 1
+    features = tl.arange(0, BLOCK_FEATURE)
+    fmask = features < FEATURE_DIM
+    if side == 0:
+        w = tl.load(enorm_weight_ptr + features, mask=fmask, other=0.0).to(tl.float32)
+        row = lane
+        while row < num_rows:
+            x = tl.load(embed_ptr + row * stride_embed_row + features, mask=fmask, other=0.0).to(tl.float32)
+            rstd = tl.rsqrt(tl.sum(x * x, axis=0) / FEATURE_DIM + eps)
+            tl.store(output_ptr + row * stride_output_row + features, x * rstd * w, mask=fmask)
+            row += HALF_PROGS
+    else:
+        w = tl.load(hnorm_weight_ptr + features, mask=fmask, other=0.0).to(tl.float32)
+        row = lane
+        while row < num_rows:
+            x = tl.load(carried_ptr + row * stride_carried_row + features, mask=fmask, other=0.0).to(tl.float32)
+            rstd = tl.rsqrt(tl.sum(x * x, axis=0) / FEATURE_DIM + eps)
+            tl.store(output_ptr + row * stride_output_row + FEATURE_DIM + features, x * rstd * w, mask=fmask)
+            row += HALF_PROGS
+
+
 def fused_eh_norm(
     embed: torch.Tensor,
     carried: torch.Tensor,
@@ -106,25 +150,42 @@ def fused_eh_norm(
         raise RuntimeError("fused eh-norm does not support feature dimensions >= 64 KiB")
 
     num_rows = embed_2d.shape[0]
-    rows_per_block = max(1, min(32, 4096 // block_feature))
     output = torch.empty(num_rows, 2 * feature_dim, dtype=embed.dtype, device=embed.device)
-    grid = (triton.cdiv(num_rows, rows_per_block),)
-    _fused_eh_norm_kernel[grid](
-        embed_2d,
-        carried_2d,
-        enorm_weight,
-        hnorm_weight,
-        output,
-        num_rows,
-        embed_2d.stride(0),
-        carried_2d.stride(0),
-        output.stride(0),
-        eps,
-        FEATURE_DIM=feature_dim,
-        BLOCK_FEATURE=block_feature,
-        ROWS_PER_BLOCK=rows_per_block,
-        num_warps=4,
-    )
+    if num_rows >= _MIN_PERSISTENT_ROWS and feature_dim >= 2048:
+        _fused_eh_norm_persistent_kernel[(2 * _PERSISTENT_HALF_PROGS,)](
+            embed_2d,
+            carried_2d,
+            enorm_weight,
+            hnorm_weight,
+            output,
+            num_rows,
+            embed_2d.stride(0),
+            carried_2d.stride(0),
+            output.stride(0),
+            eps,
+            FEATURE_DIM=feature_dim,
+            BLOCK_FEATURE=block_feature,
+            HALF_PROGS=_PERSISTENT_HALF_PROGS,
+        )
+    else:
+        rows_per_block = max(1, min(32, 4096 // block_feature))
+        grid = (triton.cdiv(num_rows, rows_per_block),)
+        _fused_eh_norm_kernel[grid](
+            embed_2d,
+            carried_2d,
+            enorm_weight,
+            hnorm_weight,
+            output,
+            num_rows,
+            embed_2d.stride(0),
+            carried_2d.stride(0),
+            output.stride(0),
+            eps,
+            FEATURE_DIM=feature_dim,
+            BLOCK_FEATURE=block_feature,
+            ROWS_PER_BLOCK=rows_per_block,
+            num_warps=4,
+        )
     return output.reshape(*original_shape[:-1], 2 * feature_dim)
 
 
