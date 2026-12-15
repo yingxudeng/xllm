@@ -1292,21 +1292,36 @@ class DecodeAclGraphRunner(AclGraphRunner):
             if pages > static_table.shape[1]:
                 raise RuntimeError("Decode graph block_table exceeds the captured page-table capacity")
 
-            entry.static_input_ids[:batch_size].copy_(input_ids)
-            entry.static_positions[:batch_size].copy_(positions)
-            entry.static_input_ids[batch_size:].zero_()
-            entry.static_positions[batch_size:].zero_()
-            static_metadata.slot_mapping[:batch_size].copy_(metadata.slot_mapping)
-            static_metadata.slot_mapping[batch_size:].fill_(-1)
-            static_table[:sequence_count, :pages].copy_(block_table[:, :pages])
-            if sequence_count > 1:
-                columns = torch.arange(pages, dtype=torch.int32, device=static_table.device)
-                static_table[:sequence_count, :pages].masked_fill_(columns * page_size >= kv_lens[:, None], 0)
-            static_table[:sequence_count, pages:].zero_()
-            static_table[sequence_count:].zero_()
             lengths = entry.kv_seq_lens_delta
-            lengths[:sequence_count].copy_(kv_lens)
-            lengths[sequence_count:].fill_(static_metadata.max_query_len)
+            if not _triton_fill_decode_entry(
+                entry.static_input_ids,
+                input_ids,
+                entry.static_positions,
+                positions,
+                static_metadata.slot_mapping,
+                metadata.slot_mapping,
+                lengths,
+                kv_lens,
+                static_table,
+                block_table,
+                pages,
+                page_size,
+                static_metadata.max_query_len,
+            ):
+                entry.static_input_ids[:batch_size].copy_(input_ids)
+                entry.static_positions[:batch_size].copy_(positions)
+                entry.static_input_ids[batch_size:].zero_()
+                entry.static_positions[batch_size:].zero_()
+                static_metadata.slot_mapping[:batch_size].copy_(metadata.slot_mapping)
+                static_metadata.slot_mapping[batch_size:].fill_(-1)
+                static_table[:sequence_count, :pages].copy_(block_table[:, :pages])
+                if sequence_count > 1:
+                    columns = torch.arange(pages, dtype=torch.int32, device=static_table.device)
+                    static_table[:sequence_count, :pages].masked_fill_(columns * page_size >= kv_lens[:, None], 0)
+                static_table[:sequence_count, pages:].zero_()
+                static_table[sequence_count:].zero_()
+                lengths[:sequence_count].copy_(kv_lens)
+                lengths[sequence_count:].fill_(static_metadata.max_query_len)
             cast("list[int]", static_metadata.kv_seq_lens_host_values)[:] = kv_host + [
                 static_metadata.max_query_len
             ] * (static_table.shape[0] - sequence_count)
@@ -1355,13 +1370,20 @@ class DecodeAclGraphRunner(AclGraphRunner):
                     != static_metadata.shared_full_read_padding_page
                 ):
                     raise ValueError("shared Full graph addresses must match the final native batch layout")
-                copy_cols = min(source_table.shape[1], full_table.shape[1])
-                full_table[:num_requests, :copy_cols].copy_(source_table[:, :copy_cols])
-                full_table[:num_requests, copy_cols:].fill_(static_metadata.shared_full_read_padding_page)
-                full_slots[:batch_size].copy_(source_slots)
-                if padded_batch_size > batch_size:
-                    full_table[num_requests:].fill_(static_metadata.shared_full_read_padding_page)
-                    full_slots[batch_size:].fill_(-1)
+                if not _triton_fill_table_and_slots(
+                    full_table,
+                    source_table,
+                    full_slots,
+                    source_slots,
+                    static_metadata.shared_full_read_padding_page,
+                ):
+                    copy_cols = min(source_table.shape[1], full_table.shape[1])
+                    full_table[:num_requests, :copy_cols].copy_(source_table[:, :copy_cols])
+                    full_table[:num_requests, copy_cols:].fill_(static_metadata.shared_full_read_padding_page)
+                    full_slots[:batch_size].copy_(source_slots)
+                    if padded_batch_size > batch_size:
+                        full_table[num_requests:].fill_(static_metadata.shared_full_read_padding_page)
+                        full_slots[batch_size:].fill_(-1)
         kv_seq_lens = decode_metadata.kv_seq_lens
         kv_seq_lens_host_values = decode_metadata.kv_seq_lens_host_values
         if dsa_positions is not None:
@@ -1655,3 +1677,37 @@ class DecodeAclGraphRunner(AclGraphRunner):
             getattr(preparation.metadata, "is_causal", True),
             "request",
         )
+
+
+_TRITON_FILL_DECODE_ENTRY: object = None
+_TRITON_FILL_TABLE_AND_SLOTS: object = None
+_TRITON_DECODE_GRAPH_FILL_LOADED = False
+
+
+def _load_triton_decode_graph_fill() -> None:
+    global _TRITON_FILL_DECODE_ENTRY, _TRITON_FILL_TABLE_AND_SLOTS, _TRITON_DECODE_GRAPH_FILL_LOADED
+    if not _TRITON_DECODE_GRAPH_FILL_LOADED:
+        try:
+            from xllm.python.kernels_npu.triton.decode_graph_fill import (
+                triton_fill_decode_graph_entry,
+                triton_fill_table_and_slots,
+            )
+
+            _TRITON_FILL_DECODE_ENTRY = triton_fill_decode_graph_entry
+            _TRITON_FILL_TABLE_AND_SLOTS = triton_fill_table_and_slots
+        except Exception:
+            _TRITON_FILL_DECODE_ENTRY = None
+            _TRITON_FILL_TABLE_AND_SLOTS = None
+        _TRITON_DECODE_GRAPH_FILL_LOADED = True
+
+
+def _triton_fill_decode_entry(*args: object) -> bool:
+    _load_triton_decode_graph_fill()
+    fn = _TRITON_FILL_DECODE_ENTRY
+    return bool(fn(*args)) if callable(fn) else False
+
+
+def _triton_fill_table_and_slots(*args: object) -> bool:
+    _load_triton_decode_graph_fill()
+    fn = _TRITON_FILL_TABLE_AND_SLOTS
+    return bool(fn(*args)) if callable(fn) else False
