@@ -962,13 +962,24 @@ class DeepseekOCRForCausalLM(PyModelBase):
     ) -> MultimodalEmbeddings:
         inputs_embeds = self.model.embed_tokens(input_ids)
         if image_embeds is not None:
-            mask = input_ids == self.image_token_id
-            # Row-order overwrite: image token positions in the flattened
-            # batch receive the encoder rows in order. A batch (e.g. a chunked
-            # prefill chunk after the image tokens) may carry zero image
-            # positions — skip the scatter then, like the other python VLMs.
-            if mask.any():
-                inputs_embeds[mask] = image_embeds.to(inputs_embeds.dtype)
+            scattered = False
+            if inputs_embeds.device.type == "npu":
+                try:
+                    from xllm.python.kernels_npu.triton.scatter_visual_embeds import triton_scatter_visual_embeds
+                except ImportError:
+                    triton_scatter_visual_embeds = None
+                if triton_scatter_visual_embeds is not None:
+                    scattered = triton_scatter_visual_embeds(
+                        inputs_embeds, input_ids, self.image_token_id, image_embeds
+                    )
+            if not scattered:
+                mask = input_ids == self.image_token_id
+                # Row-order overwrite: image token positions in the flattened
+                # batch receive the encoder rows in order. A batch (e.g. a chunked
+                # prefill chunk after the image tokens) may carry zero image
+                # positions — skip the scatter then, like the other python VLMs.
+                if mask.any():
+                    inputs_embeds[mask] = image_embeds.to(inputs_embeds.dtype)
         return MultimodalEmbeddings(inputs_embeds)
 
     def load_weights(self, state_dicts: Sequence[StateDictLike]) -> None:

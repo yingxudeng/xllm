@@ -52,10 +52,20 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
         video_embeds: torch.Tensor | None = None,
     ) -> MultimodalEmbeddings:
         """Merge the current chunk's visual rows selected by the C++ MM gather."""
+        inputs_embeds = self.model.embed_tokens(input_ids)
         modalities = [(image_embeds, self.image_token_id), (video_embeds, self.video_token_id)]
-        visual_rows = []
+        scatter_fn = None
+        if inputs_embeds.device.type == "npu":
+            try:
+                from xllm.python.kernels_npu.triton.scatter_visual_embeds import triton_scatter_visual_embeds
+
+                scatter_fn = triton_scatter_visual_embeds
+            except ImportError:
+                scatter_fn = None
         for embeds, token_id in modalities:
             if embeds is None:
+                continue
+            if scatter_fn is not None and scatter_fn(inputs_embeds, input_ids, token_id, embeds, validate_count=True):
                 continue
             indices = (input_ids == token_id).nonzero().flatten()
             expected_shape = (indices.numel(), self.cfg.hidden_size)
@@ -63,10 +73,6 @@ class Qwen3_5ForConditionalGeneration(Qwen3_5ForCausalLM):
                 raise ValueError(f"visual embedding shape {tuple(embeds.shape)} does not match {expected_shape}")
             if expected_shape[0] == 0:
                 continue
-            visual_rows.append((embeds, indices))
-
-        inputs_embeds = self.model.embed_tokens(input_ids)
-        for embeds, indices in visual_rows:
             # Copy whole token rows; elementwise masked_scatter uses AI CPU on Ascend.
             inputs_embeds.index_copy_(0, indices, embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype))
         return MultimodalEmbeddings(inputs_embeds)
