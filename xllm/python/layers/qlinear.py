@@ -43,6 +43,7 @@ class QLinear(nn.Module):
         self.out_features = out_features
         self.kind = kind
         self.row_parallel = row_parallel
+        self._device = device
         self.use_w8a8: bool | None = None
         # fp weight (used iff use_w8a8 is False)
         self.weight = nn.Parameter(torch.empty(out_features, in_features, dtype=dtype, device=device))
@@ -55,7 +56,15 @@ class QLinear(nn.Module):
     def resolve_quant(self, has_quant_tensors: bool) -> None:
         self.use_w8a8 = bool(has_quant_tensors)
         if self.use_w8a8:
-            self._build_w8a8()
+            # Release unused FP parameters before allocating W8A8 storage so
+            # quantized checkpoints do not retain dead BF16 weights in HBM.
+            if self.weight is not None:
+                self._device = self.weight.device
+                self.register_parameter("weight", None)
+            if self.bias is not None:
+                self.register_parameter("bias", None)
+            if self._w8a8 is None:
+                self._build_w8a8()
 
     def _build_w8a8(self) -> None:
         from xllm.python.models.deepseek_v32 import (
@@ -63,7 +72,7 @@ class QLinear(nn.Module):
             W8A8StaticLinear,
         )
 
-        device = self.weight.device
+        device = self.weight.device if self.weight is not None else self._device
         cls = W8A8DynamicLinear if self.kind == "dynamic" else W8A8StaticLinear
         if cls is W8A8StaticLinear:
             self._w8a8 = cls(self.in_features, self.out_features, device, row_parallel=self.row_parallel)

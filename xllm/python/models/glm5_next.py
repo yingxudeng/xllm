@@ -2736,7 +2736,7 @@ class Glm5NextForCausalLM(PyModelBase):
             raise ValueError("GLM EPLv2 requires a W8A8 expert checkpoint")
         start, end = moe_mod.local_expert_start, moe_mod.local_expert_end
         if moe_mod.experts is None:
-            ref = moe_mod.shared_experts.gate_up_proj.weight
+            ref = moe_mod.gate.weight
             moe_mod.experts = Glm5NextExperts(self.cfg, ref.dtype, ref.device)
         if L.find(mlp + "experts.gate_up_proj") is not None:
             gu = L.get_tensor(mlp + "experts.gate_up_proj")[start:end]
