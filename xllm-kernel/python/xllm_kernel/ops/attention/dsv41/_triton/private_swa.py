@@ -91,12 +91,16 @@ def private_swa_metadata(
     return slots, positions, lengths, seq_lengths, private_pages
 
 
-@triton.jit
+_NUM_VECTOR_CORES = 48
+
+
+@triton.jit(do_not_specialize=["batch"])
 def _private_swa_pack_kernel(
     ring,
     kv,
     slots,
     cache,
+    batch,
     KV_BATCH: tl.constexpr,
     KV_ROW: tl.constexpr,
     KV_COL: tl.constexpr,
@@ -106,33 +110,61 @@ def _private_swa_pack_kernel(
     DIM: tl.constexpr,
     ROWS: tl.constexpr,
 ):
-    owner = tl.program_id(0)
-    row = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    span: tl.constexpr = WINDOW + WIDTH
+    tiles_per_seq: tl.constexpr = (span + ROWS - 1) // ROWS
+    total_tiles = batch * tiles_per_seq
     col = tl.arange(0, DIM)
-    slot = tl.load(slots + owner * WINDOW + row, row < WINDOW, -1)
-    past = tl.load(ring + tl.maximum(slot, 0)[:, None] * DIM + col[None, :], (slot >= 0)[:, None], 0)
-    current = tl.load(
-        kv + owner * KV_BATCH + (row[:, None] - WINDOW) * KV_ROW + col[None, :] * KV_COL,
-        ((row >= WINDOW) & (row < WINDOW + WIDTH))[:, None],
-        0,
-    )
-    value = tl.where((row < WINDOW)[:, None], past, current)
-    tl.store(cache + (owner * CAPACITY + row[:, None]) * DIM + col[None, :], value, (row < WINDOW + WIDTH)[:, None])
+    tiles_per_prog = (total_tiles + num_progs - 1) // num_progs
+    t_start = pid * tiles_per_prog
+    t_end = tl.minimum(t_start + tiles_per_prog, total_tiles)
+    for tile in range(t_start, t_end):
+        owner = tile // tiles_per_seq
+        row_start = (tile % tiles_per_seq) * ROWS
+        row = row_start + tl.arange(0, ROWS)
+        if row_start + ROWS <= WINDOW:
+            # Pure history tile: skip current KV address generation and masked loads.
+            slot = tl.load(slots + owner * WINDOW + row)
+            value = tl.load(ring + tl.maximum(slot, 0)[:, None] * DIM + col[None, :], (slot >= 0)[:, None], 0)
+            tl.store(cache + (owner * CAPACITY + row[:, None]) * DIM + col[None, :], value)
+        elif row_start >= WINDOW:
+            # Pure current tile: skip history slot and ring cache loads.
+            active = row < span
+            value = tl.load(
+                kv + owner * KV_BATCH + (row[:, None] - WINDOW) * KV_ROW + col[None, :] * KV_COL,
+                active[:, None],
+                0,
+            )
+            tl.store(cache + (owner * CAPACITY + row[:, None]) * DIM + col[None, :], value, active[:, None])
+        else:
+            slot = tl.load(slots + owner * WINDOW + row, row < WINDOW, -1)
+            past = tl.load(ring + tl.maximum(slot, 0)[:, None] * DIM + col[None, :], (slot >= 0)[:, None], 0)
+            current = tl.load(
+                kv + owner * KV_BATCH + (row[:, None] - WINDOW) * KV_ROW + col[None, :] * KV_COL,
+                ((row >= WINDOW) & (row < span))[:, None],
+                0,
+            )
+            value = tl.where((row < WINDOW)[:, None], past, current)
+            tl.store(cache + (owner * CAPACITY + row[:, None]) * DIM + col[None, :], value, (row < span)[:, None])
 
 
 def pack_private_swa(ring: torch.Tensor, kv: torch.Tensor, slots: torch.Tensor, cache: torch.Tensor) -> None:
     batch, window = slots.shape
     current = kv.view(batch, -1, cache.size(-1))
     width = current.size(1)
-    _private_swa_pack_kernel[(batch, triton.cdiv(window + width, 8))](
+    rows = 32 if batch >= 8 else 8
+    total_tiles = batch * triton.cdiv(window + width, rows)
+    _private_swa_pack_kernel[(min(_NUM_VECTOR_CORES, total_tiles),)](
         ring.view(-1, cache.size(-1)),
         current,
         slots,
         cache,
+        batch,
         *current.stride(),
         window,
         width,
         cache.size(1),
         cache.size(-1),
-        8,
+        rows,
     )
