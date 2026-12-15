@@ -123,6 +123,10 @@ def _select_candidate_blocks(
     topk_blocks: int,
     block_size: int,
 ) -> torch.Tensor:
+    if score.device.type == "npu" and block_size > 0 and block_size <= 2048:
+        from xllm.python.kernels_npu.triton.csa2_indexer import triton_select_candidate_blocks
+
+        return triton_select_candidate_blocks(score, compress_lens, topk_blocks, block_size)
     width = score.size(-1)
     padded = torch.nn.functional.pad(score, (0, -width % block_size), value=float("-inf"))
     blocks = padded.unflatten(-1, (-1, block_size)).amax(dim=-1)
@@ -588,6 +592,15 @@ class Csa2AttentionBackend(DsaAttentionBackend):
                         )
                     score.masked_fill_(~pool[tile_start:tile_end], float("-inf"))
                 topk = min(self.index_topk, score.size(-1))
+                if score.device.type == "npu":
+                    from xllm.python.kernels_npu.triton.csa2_indexer import (
+                        can_use_npu_pick_sorted_topk,
+                        npu_pick_sorted_topk_indices,
+                    )
+
+                    if can_use_npu_pick_sorted_topk(score, topk):
+                        row_tiles.append(npu_pick_sorted_topk_indices(score, topk, offset))
+                        continue
                 order = torch.argsort(score, dim=-1, descending=True, stable=True)
                 idxs = order[..., :topk].sort(dim=-1).values
                 finite = torch.isfinite(score.gather(-1, idxs))
