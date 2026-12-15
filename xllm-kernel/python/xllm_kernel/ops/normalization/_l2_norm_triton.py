@@ -53,6 +53,43 @@ if current_platform.is_npu():
                 xs = tl.load(X + row_idx * N + col_idx, mask=mask, other=0.0).to(tl.float32)
                 tl.store(Y + row_idx * N + col_idx, xs * rsqrt, mask=mask)
 
+    _ONE_PASS_MAX_COLS = 256
+
+    def _is_graph_capturing() -> bool:
+        npu = getattr(torch, "npu", None)
+        fn = getattr(npu, "is_current_stream_capturing", None)
+        if fn is None:
+            return False
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+
+    @triton.jit
+    def _l2_norm_one_pass_kernel(
+        X: tl.tensor,
+        Y: tl.tensor,
+        eps: tl.tensor,
+        M: tl.tensor,
+        N: tl.tensor,
+        BLOCK_N: tl.constexpr,
+        MBLOCK: tl.constexpr,
+        NUM_PROGS: tl.constexpr,
+    ) -> None:
+        pid = tl.program_id(0)
+        col_offs = tl.arange(0, BLOCK_N)[None, :]
+        col_mask = col_offs < N
+        row_offs = tl.arange(0, MBLOCK)[:, None]
+        row_start = pid * MBLOCK
+        step = NUM_PROGS * MBLOCK
+        while row_start < M:
+            row_idx = row_start + row_offs
+            mask = (row_idx < M) & col_mask
+            xs = tl.load(X + row_idx * N + col_offs, mask=mask, other=0.0).to(tl.float32)
+            rsqrt = tl.rsqrt(tl.sum(xs * xs, axis=1)[:, None] + eps)
+            tl.store(Y + row_idx * N + col_offs, xs * rsqrt, mask=mask)
+            row_start += step
+
     # Compile and load one generic BF16 kernel before ACLGraph capture.
     _l2_norm_kernel.warmup(
         torch.bfloat16,
@@ -90,16 +127,34 @@ if current_platform.is_npu():
             raise ValueError("L2Norm dimensions must fit in int32")
         contiguous = input.contiguous()
         output = torch.empty(input.shape, dtype=input.dtype, device=input.device)
-        rows_per_core = triton.cdiv(rows, _NUM_VECTOR_CORES)
-        _l2_norm_kernel[(_NUM_VECTOR_CORES,)](
-            contiguous,
-            output,
-            float(eps),
-            rows,
-            cols,
-            triton.cdiv(rows_per_core, _MBLOCK),
-            triton.cdiv(cols, _BLOCK_N),
-            BLOCK_N=_BLOCK_N,
-            MBLOCK=_MBLOCK,
-        )
+        if cols <= _ONE_PASS_MAX_COLS and _is_graph_capturing():
+            block_n = triton.next_power_of_2(cols)
+            max_mblock = min(64, max(1, 8192 // block_n))
+            mblock = 1
+            while mblock * 2 <= max_mblock and triton.cdiv(rows, mblock * 2) >= _NUM_VECTOR_CORES:
+                mblock *= 2
+            num_progs = min(triton.cdiv(rows, mblock), _NUM_VECTOR_CORES)
+            _l2_norm_one_pass_kernel[(num_progs,)](
+                contiguous,
+                output,
+                float(eps),
+                rows,
+                cols,
+                BLOCK_N=block_n,
+                MBLOCK=mblock,
+                NUM_PROGS=num_progs,
+            )
+        else:
+            rows_per_core = triton.cdiv(rows, _NUM_VECTOR_CORES)
+            _l2_norm_kernel[(_NUM_VECTOR_CORES,)](
+                contiguous,
+                output,
+                float(eps),
+                rows,
+                cols,
+                triton.cdiv(rows_per_core, _MBLOCK),
+                triton.cdiv(cols, _BLOCK_N),
+                BLOCK_N=_BLOCK_N,
+                MBLOCK=_MBLOCK,
+            )
         return output
