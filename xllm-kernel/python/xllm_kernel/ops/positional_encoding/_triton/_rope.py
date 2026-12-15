@@ -24,7 +24,7 @@ from triton.language.extra.cann.extension import extract_slice, get_element, ins
 from xllm_kernel.ops._tilelang import VECTOR_CORES
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["batch_size"])
 def _split_qkv_rmsnorm_rope_kernel(
     input_gm_ptr,
     q_gm_ptr,
@@ -220,6 +220,78 @@ def _split_qkv_rmsnorm_rope_kernel(
         mblk_idx += v_batch_size_per_iter_per_vec
 
 
+@triton.jit(do_not_specialize=["batch_size"])
+def _split_qkv_rmsnorm_rope_decode_kernel(
+    input_ptr,
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    q_weight_ptr,
+    k_weight_ptr,
+    positions_ptr,
+    cos_sin_ptr,
+    batch_size,
+    eps: tl.constexpr,
+    Q_HEADS: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    Q_HEADS_PAD: tl.constexpr,
+    KV_HEADS_PAD: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HALF_DIM: tl.constexpr,
+):
+    """Single-token-per-core vectorized split QKV + RMSNorm + RoPE for decode (T <= 48)."""
+    t = tl.program_id(0)
+    if t >= batch_size:
+        return
+    t64 = t.to(tl.int64)
+    total_hidden: tl.constexpr = (Q_HEADS + 2 * KV_HEADS) * HEAD_DIM
+    q_hidden: tl.constexpr = Q_HEADS * HEAD_DIM
+    kv_hidden: tl.constexpr = KV_HEADS * HEAD_DIM
+
+    half_offs = tl.arange(0, HALF_DIM)
+    qh_offs = tl.arange(0, Q_HEADS_PAD)
+    kvh_offs = tl.arange(0, KV_HEADS_PAD)
+    qh_mask = (qh_offs < Q_HEADS)[:, None]
+    kvh_mask = (kvh_offs < KV_HEADS)[:, None]
+
+    qw_lo = tl.load(q_weight_ptr + half_offs).to(tl.float32)[None, :]
+    qw_hi = tl.load(q_weight_ptr + HALF_DIM + half_offs).to(tl.float32)[None, :]
+    kw_lo = tl.load(k_weight_ptr + half_offs).to(tl.float32)[None, :]
+    kw_hi = tl.load(k_weight_ptr + HALF_DIM + half_offs).to(tl.float32)[None, :]
+
+    pos = tl.load(positions_ptr + t64).to(tl.int64)
+    cs_base = cos_sin_ptr + pos * HEAD_DIM
+    cos = tl.load(cs_base + half_offs)[None, :]
+    sin = tl.load(cs_base + HALF_DIM + half_offs)[None, :]
+
+    in_row = input_ptr + t64 * total_hidden
+    q_offs = qh_offs[:, None] * HEAD_DIM + half_offs[None, :]
+    qx_lo = tl.load(in_row + q_offs, mask=qh_mask, other=0).to(tl.float32)
+    qx_hi = tl.load(in_row + q_offs + HALF_DIM, mask=qh_mask, other=0).to(tl.float32)
+    q_rstd = tl.rsqrt(tl.sum(qx_lo * qx_lo + qx_hi * qx_hi, axis=1) / HEAD_DIM + eps)[:, None]
+    qn_lo = (qx_lo * q_rstd * qw_lo).to(q_ptr.dtype.element_ty)
+    qn_hi = (qx_hi * q_rstd * qw_hi).to(q_ptr.dtype.element_ty)
+    q_out = q_ptr + t64 * q_hidden
+    tl.store(q_out + q_offs, qn_lo * cos - qn_hi * sin, mask=qh_mask)
+    tl.store(q_out + q_offs + HALF_DIM, qn_hi * cos + qn_lo * sin, mask=qh_mask)
+
+    k_in = in_row + q_hidden
+    kv_offs = kvh_offs[:, None] * HEAD_DIM + half_offs[None, :]
+    kx_lo = tl.load(k_in + kv_offs, mask=kvh_mask, other=0).to(tl.float32)
+    kx_hi = tl.load(k_in + kv_offs + HALF_DIM, mask=kvh_mask, other=0).to(tl.float32)
+    k_rstd = tl.rsqrt(tl.sum(kx_lo * kx_lo + kx_hi * kx_hi, axis=1) / HEAD_DIM + eps)[:, None]
+    kn_lo = (kx_lo * k_rstd * kw_lo).to(k_ptr.dtype.element_ty)
+    kn_hi = (kx_hi * k_rstd * kw_hi).to(k_ptr.dtype.element_ty)
+    k_out = k_ptr + t64 * kv_hidden
+    tl.store(k_out + kv_offs, kn_lo * cos - kn_hi * sin, mask=kvh_mask)
+    tl.store(k_out + kv_offs + HALF_DIM, kn_hi * cos + kn_lo * sin, mask=kvh_mask)
+
+    v_in = in_row + q_hidden + kv_hidden
+    v_out = v_ptr + t64 * kv_hidden
+    tl.store(v_out + kv_offs, tl.load(v_in + kv_offs, mask=kvh_mask, other=0), mask=kvh_mask)
+    tl.store(v_out + kv_offs + HALF_DIM, tl.load(v_in + kv_offs + HALF_DIM, mask=kvh_mask, other=0), mask=kvh_mask)
+
+
 def split_qkv_rmsnorm_rope(
     qkv: torch.Tensor,
     cos_sin_cache: torch.Tensor,
@@ -242,6 +314,34 @@ def split_qkv_rmsnorm_rope(
 
     q_head_num = q_hidden_size // head_dim
     kv_head_num = kv_hidden_size // head_dim
+
+    if (
+        0 < batch_size <= num_vectorcore
+        and rope_dim == head_dim
+        and head_dim >= 2
+        and (head_dim & (head_dim - 1)) == 0
+        and q_head_num <= 64
+        and kv_head_num <= 32
+    ):
+        _split_qkv_rmsnorm_rope_decode_kernel[(batch_size,)](
+            qkv,
+            q_output,
+            k_output,
+            v_output,
+            q_weight,
+            k_weight,
+            positions,
+            cos_sin_cache,
+            batch_size,
+            eps=eps,
+            Q_HEADS=q_head_num,
+            KV_HEADS=kv_head_num,
+            Q_HEADS_PAD=triton.next_power_of_2(q_head_num),
+            KV_HEADS_PAD=triton.next_power_of_2(kv_head_num),
+            HEAD_DIM=head_dim,
+            HALF_DIM=head_dim // 2,
+        )
+        return q_output, k_output, v_output
 
     UB_SIZE = 87040
     factor = 5 * q_hidden_size + 3 * kv_hidden_size + rope_dim * 2 + q_head_num * rope_dim // 2
