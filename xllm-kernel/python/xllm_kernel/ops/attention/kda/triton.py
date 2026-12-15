@@ -11,7 +11,10 @@ if current_platform.is_npu():
     from triton.runtime.jit import MockTensor
 
     from xllm_kernel.ops.attention.kda import CAUSAL_CONV1D_UPDATE_V2_CONTRACT
-    from xllm_kernel.ops.attention.kda.npu._causal_conv1d import _causal_conv1d_update_kernel_npu_tiled_v2
+    from xllm_kernel.ops.attention.kda.npu._causal_conv1d import (
+        _causal_conv1d_update_kernel_npu_tiled_v2,
+        _causal_conv1d_update_w4_fused_kernel,
+    )
     from xllm_kernel.registry import register_kernel
 
     # All pointers and runtime scalars opt out of value/alignment specialization.
@@ -50,6 +53,47 @@ if current_platform.is_npu():
         T_CHUNK=16,
         grid=(2, 2),
     )._init_handles()
+    for _weight_row_major in (True, False):
+        _causal_conv1d_update_w4_fused_kernel.warmup(
+            x_ptr=MockTensor(dtype=torch.bfloat16),
+            w_ptr=MockTensor(dtype=torch.bfloat16),
+            bias_ptr=MockTensor(dtype=torch.bfloat16),
+            conv_state_ptr=MockTensor(dtype=torch.bfloat16),
+            conv_state_indices_ptr=MockTensor(dtype=torch.int32),
+            num_accepted_tokens_ptr=MockTensor(dtype=torch.int32),
+            query_start_loc_ptr=MockTensor(dtype=torch.int32),
+            o_ptr=MockTensor(dtype=torch.bfloat16),
+            batch=2,
+            dim=257,
+            seqlen=3,
+            num_cache_lines=4,
+            stride_x_token=257,
+            stride_w_width=257,
+            stride_conv_state_seq=1285,
+            stride_conv_state_tok=257,
+            stride_state_indices=2,
+            stride_o_token=257,
+            has_bias=1,
+            apply_silu=1,
+            is_spec_decoding=1,
+            has_query_start_loc=1,
+            has_state_indices=1,
+            pad_slot_id=-1,
+            WEIGHT_ROW_MAJOR=_weight_row_major,
+            BLOCK_N=256,
+            grid=(2, 2),
+        )._init_handles()
+
+    _DUMMY_I32_BY_DEVICE: dict[int, torch.Tensor] = {}
+
+    def _dummy_i32(device: torch.device) -> torch.Tensor:
+        idx = device.index if device.index is not None else torch.npu.current_device()
+        buf = _DUMMY_I32_BY_DEVICE.get(idx)
+        if buf is None:
+            with torch.inference_mode(False):
+                buf = torch.empty(1, dtype=torch.int32, device=device)
+            _DUMMY_I32_BY_DEVICE[idx] = buf
+        return buf
 
     def _check_tensor(tensor: torch.Tensor, name: str, *, metadata: bool = False) -> None:
         if tensor.device.type != "npu" or tensor.device.index != torch.npu.current_device():
@@ -87,15 +131,20 @@ if current_platform.is_npu():
         dim, width = weight.shape
         if dim == 0 or conv_state.ndim != 3 or conv_state.shape[0] == 0 or conv_state.shape[2] != dim:
             raise ValueError("conv_state must be [slots, state, dim] with positive slots and dim")
-        if query_start_loc is None:
+        has_qsl = query_start_loc is not None
+        if not has_qsl:
             if value.ndim not in (2, 3) or value.shape[1] != dim:
                 raise ValueError("dense value must be [B, dim] or [B, dim, T]")
-            dense = value.unsqueeze(dim=-1) if value.ndim == 2 else value
-            batch, _, seqlen = dense.shape
-            if batch == 0 or seqlen == 0:
-                raise ValueError("dense batch and sequence length must be positive")
-            x = dense.transpose(dim0=1, dim1=2).contiguous().view(size=(batch * seqlen, dim))
-            lengths = torch.arange(end=batch + 1, dtype=torch.int32, device=value.device) * seqlen
+            if value.ndim == 2:
+                batch, seqlen = value.shape[0], 1
+                if batch == 0:
+                    raise ValueError("dense batch and sequence length must be positive")
+                x = value.contiguous()
+            else:
+                batch, _, seqlen = value.shape
+                if batch == 0 or seqlen == 0:
+                    raise ValueError("dense batch and sequence length must be positive")
+                x = value.transpose(dim0=1, dim1=2).contiguous().view(size=(batch * seqlen, dim))
         else:
             _check_tensor(tensor=query_start_loc, name="query_start_loc", metadata=True)
             if query_start_loc.ndim != 1 or query_start_loc.numel() < 2:
@@ -105,39 +154,98 @@ if current_platform.is_npu():
             batch = query_start_loc.numel() - 1
             seqlen = max_query_len
             x = value.contiguous()
-            lengths = query_start_loc.to(dtype=torch.int32).contiguous()
         spec = num_accepted_tokens is not None
         state_len = width - 1 + (seqlen - 1 if spec else 0)
         if conv_state.shape[1] < state_len:
             raise ValueError("conv_state capacity is smaller than the convolution/verify history")
-        if state_indices is None:
+        has_indices = state_indices is not None
+        if not has_indices:
             if conv_state.shape[0] < batch:
                 raise ValueError("default state indices require at least one slot per sequence")
-            indices = torch.arange(end=batch, dtype=torch.int32, device=value.device)
         else:
             _check_tensor(tensor=state_indices, name="state_indices", metadata=True)
             if state_indices.ndim not in (1, 2) or state_indices.shape[0] != batch:
                 raise ValueError("state_indices must be [sequences] or [sequences, >=2]")
             if state_indices.ndim == 2 and state_indices.shape[1] < 2:
                 raise ValueError("state_indices slot table requires at least two columns")
-            indices = state_indices.to(dtype=torch.int32).contiguous()
-        if num_accepted_tokens is None:
-            accepted = torch.ones(size=(batch,), dtype=torch.int32, device=value.device)
-        else:
+        if spec:
             _check_tensor(tensor=num_accepted_tokens, name="num_accepted_tokens", metadata=True)
             if num_accepted_tokens.shape != (batch,):
                 raise ValueError("num_accepted_tokens must be [sequences]")
-            accepted = num_accepted_tokens.to(dtype=torch.int32).contiguous()
-        if bias is None:
-            bias_kernel = torch.zeros(size=(dim,), dtype=weight.dtype, device=value.device)
-        else:
+        if bias is not None:
             _check_tensor(tensor=bias, name="bias")
             if bias.shape != (dim,):
                 raise ValueError("bias must be [dim]")
-            bias_kernel = bias.contiguous()
+
         state = conv_state.contiguous()
-        weights = weight.transpose(dim0=0, dim1=1).contiguous()
         output = torch.empty_like(input=x)
+
+        if width == 4:
+            weight_row_major = weight.is_contiguous()
+            if weight_row_major:
+                w_kernel = weight
+                stride_w_width = 1
+            else:
+                w_kernel = weight.transpose(dim0=0, dim1=1).contiguous()
+                stride_w_width = w_kernel.stride(dim=0)
+            dummy_i32 = None
+            if not (has_indices and has_qsl and spec):
+                dummy_i32 = _dummy_i32(value.device)
+            indices = state_indices.to(dtype=torch.int32).contiguous() if has_indices else dummy_i32
+            lengths = query_start_loc.to(dtype=torch.int32).contiguous() if has_qsl else dummy_i32
+            accepted = num_accepted_tokens.to(dtype=torch.int32).contiguous() if spec else dummy_i32
+            bias_kernel = bias.contiguous() if bias is not None else w_kernel
+            _causal_conv1d_update_w4_fused_kernel[(batch, triton.cdiv(x=dim, y=256))](
+                x_ptr=x,
+                w_ptr=w_kernel,
+                bias_ptr=bias_kernel,
+                conv_state_ptr=state,
+                conv_state_indices_ptr=indices,
+                num_accepted_tokens_ptr=accepted,
+                query_start_loc_ptr=lengths,
+                o_ptr=output,
+                batch=batch,
+                dim=dim,
+                seqlen=seqlen,
+                num_cache_lines=state.shape[0],
+                stride_x_token=x.stride(dim=0),
+                stride_w_width=stride_w_width,
+                stride_conv_state_seq=state.stride(dim=0),
+                stride_conv_state_tok=state.stride(dim=1),
+                stride_state_indices=indices.stride(dim=0) if has_indices else 1,
+                stride_o_token=output.stride(dim=0),
+                has_bias=int(bias is not None),
+                apply_silu=int(activation),
+                is_spec_decoding=int(spec),
+                has_query_start_loc=int(has_qsl),
+                has_state_indices=int(has_indices),
+                pad_slot_id=pad_slot_id,
+                WEIGHT_ROW_MAJOR=weight_row_major,
+                BLOCK_N=256,
+            )
+            if not conv_state.is_contiguous():
+                conv_state.copy_(other=state)
+            return output
+
+        lengths = (
+            query_start_loc.to(dtype=torch.int32).contiguous()
+            if has_qsl
+            else torch.arange(end=batch + 1, dtype=torch.int32, device=value.device) * seqlen
+        )
+        indices = (
+            state_indices.to(dtype=torch.int32).contiguous()
+            if has_indices
+            else torch.arange(end=batch, dtype=torch.int32, device=value.device)
+        )
+        accepted = (
+            num_accepted_tokens.to(dtype=torch.int32).contiguous()
+            if spec
+            else torch.ones(size=(batch,), dtype=torch.int32, device=value.device)
+        )
+        bias_kernel = (
+            bias.contiguous() if bias is not None else torch.zeros(size=(dim,), dtype=weight.dtype, device=value.device)
+        )
+        weights = weight.transpose(dim0=0, dim1=1).contiguous()
         zero_indices = torch.zeros(size=(batch,), dtype=torch.int32, device=value.device)
         _causal_conv1d_update_kernel_npu_tiled_v2[(batch, triton.cdiv(x=dim, y=256))](
             x_ptr=x,
