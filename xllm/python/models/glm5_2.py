@@ -368,8 +368,12 @@ def _attn_dp_gather_inputs(
     if hidden.shape[0] != local_tokens or positions.shape[0] != local_tokens:
         raise ValueError("attention DP execution counts must match local hidden and positions")
     pad = max(counts) - local_tokens
-    hidden = F.pad(hidden, (0, 0, 0, pad))
-    positions = F.pad(positions.to(torch.int64), (0, pad))
+    if pad:
+        hidden = F.pad(hidden, (0, 0, 0, pad))
+        positions = F.pad(positions.to(torch.int64), (0, pad))
+    else:
+        hidden = hidden.contiguous()
+        positions = (positions if positions.dtype == torch.int64 else positions.to(torch.int64)).contiguous()
     hidden = distributed.all_gather(hidden, dim=0, world_size=cfg.dp_size, group_name="dp")
     positions = distributed.all_gather(positions, dim=0, world_size=cfg.dp_size, group_name="dp")
     return hidden, positions
@@ -699,9 +703,27 @@ class Glm52MLAAttention(DeepseekV3MLAAttention):
         q_latent, q_rope = owner_query.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         q_pe = kernels.interleaved_rotary_embedding(q_rope, local_rope[2], local_rope[3])
         kv = self.kv_a_proj_with_mqa(local_hidden)
-        k_latent_raw, k_rope = kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-        k_latent = self.kv_a_layernorm(k_latent_raw).unsqueeze(1)
-        k_pe = kernels.interleaved_rotary_embedding(k_rope.unsqueeze(1), local_rope[2], local_rope[3])
+        fused_kv = None
+        if kv.device.type in ("npu", "privateuseone"):
+            from xllm.python.kernels_npu.triton.glm52_attn_dp_kv_rope import (
+                triton_glm52_kv_norm_interleave_rope,
+            )
+
+            fused_kv = triton_glm52_kv_norm_interleave_rope(
+                kv,
+                self.kv_a_layernorm.weight,
+                local_rope[2],
+                local_rope[3],
+                self.kv_lora_rank,
+                self.qk_rope_head_dim,
+                self.kv_a_layernorm.eps,
+            )
+        if fused_kv is not None:
+            k_latent, k_pe = fused_kv
+        else:
+            k_latent_raw, k_rope = kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+            k_latent = self.kv_a_layernorm(k_latent_raw).unsqueeze(1)
+            k_pe = kernels.interleaved_rotary_embedding(k_rope.unsqueeze(1), local_rope[2], local_rope[3])
         topk = self._select_topk(
             local_hidden, local_q_c, backend, *local_rope, local_query_cos_sin, prev_topk, reuse_topk
         )
