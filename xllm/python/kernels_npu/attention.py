@@ -76,9 +76,6 @@ class FiaVisibility:
         mask = self._live.get(cache_key) if not decode_workspace or shared_workspace else None
         if mask is None:
             lengths = kv_lengths.view(-1, 1, 1, 1)
-            if key_positions is None:
-                dtype = torch.int32 if decode_workspace else torch.int64
-                key_positions = torch.arange(kv_capacity, dtype=dtype, device=lengths.device).view(1, 1, 1, -1)
             if shared_workspace:
                 shape = (lengths.shape[0], 1, query_width, kv_capacity)
                 mask = get_execution_workspace(
@@ -87,22 +84,56 @@ class FiaVisibility:
                         lengths.numel() * query_width * kv_capacity, dtype=torch.bool, device=lengths.device
                     ),
                 ).view(shape)
-                if causal and query_width > 1:
-                    offsets = torch.arange(query_width, dtype=lengths.dtype, device=lengths.device)
-                    query_positions = lengths - query_width + offsets.view(1, 1, -1, 1)
-                    torch.gt(key_positions, query_positions, out=mask)
-                else:
-                    torch.ge(key_positions, lengths, out=mask)
+                fused_mask = None
+                if key_positions is None and kv_lengths.device.type in ("npu", "privateuseone"):
+                    from xllm.python.kernels_npu.triton.fia_visibility_mask import triton_fia_visibility_mask
+
+                    fused_mask = triton_fia_visibility_mask(
+                        kv_lengths,
+                        query_width,
+                        kv_capacity,
+                        causal=causal,
+                        sliding_window=0,
+                        out=mask,
+                    )
+                if fused_mask is None:
+                    if key_positions is None:
+                        key_positions = torch.arange(kv_capacity, dtype=torch.int32, device=lengths.device).view(
+                            1, 1, 1, -1
+                        )
+                    if causal and query_width > 1:
+                        offsets = torch.arange(query_width, dtype=lengths.dtype, device=lengths.device)
+                        query_positions = lengths - query_width + offsets.view(1, 1, -1, 1)
+                        torch.gt(key_positions, query_positions, out=mask)
+                    else:
+                        torch.ge(key_positions, lengths, out=mask)
             else:
-                if sliding_window > 0 or (causal and query_width > 1):
-                    rows = torch.arange(query_width, device=lengths.device).view(1, 1, -1, 1)
-                    query_positions = lengths - query_width + rows
-                    mask = key_positions > query_positions if causal else key_positions >= lengths
-                    if sliding_window > 0:
-                        mask = mask | (key_positions <= query_positions - sliding_window)
+                fused_mask = None
+                if key_positions is None and kv_lengths.device.type in ("npu", "privateuseone"):
+                    from xllm.python.kernels_npu.triton.fia_visibility_mask import triton_fia_visibility_mask
+
+                    fused_mask = triton_fia_visibility_mask(
+                        kv_lengths,
+                        query_width,
+                        kv_capacity,
+                        causal=causal,
+                        sliding_window=sliding_window,
+                    )
+                if fused_mask is not None:
+                    mask = fused_mask
                 else:
-                    mask = key_positions >= lengths
-                mask = mask.expand(-1, 1, query_width, -1).contiguous()
+                    if key_positions is None:
+                        dtype = torch.int32 if decode_workspace else torch.int64
+                        key_positions = torch.arange(kv_capacity, dtype=dtype, device=lengths.device).view(1, 1, 1, -1)
+                    if sliding_window > 0 or (causal and query_width > 1):
+                        rows = torch.arange(query_width, device=lengths.device).view(1, 1, -1, 1)
+                        query_positions = lengths - query_width + rows
+                        mask = key_positions > query_positions if causal else key_positions >= lengths
+                        if sliding_window > 0:
+                            mask = mask | (key_positions <= query_positions - sliding_window)
+                    else:
+                        mask = key_positions >= lengths
+                    mask = mask.expand(-1, 1, query_width, -1).contiguous()
             if not decode_workspace or shared_workspace:
                 self._live[cache_key] = mask
         return {"atten_mask": borrow_acl_graph_tensor(mask) if borrow else mask}
